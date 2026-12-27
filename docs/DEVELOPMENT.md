@@ -23,11 +23,13 @@
 ```powershell
 py -3.13 -m venv .venv
 $python = '.\.venv\Scripts\python.exe'
-& $python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+& $python -m pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu
 & $python -m pip install -e ".[dev,train]" ruff build
 ```
 
-pip のない uv 環境では `uv pip install --python .\.venv\Scripts\python.exe -e ".[dev,train]" ruff` で不足分を補える。無断で CUDA 版と CPU 版を入れ替えない。
+CI と新しい CPU 検証環境では、同梱モデルの読み込みとエクスポートをテストした PyTorch 2.14.1 と torchvision 0.29.1 を組み合わせる。CPU 版 2.16.0 では `torch.jit.script` を呼べず、エクスポートとモデル読み込みのテストが失敗する。固定版を更新するときはこの両方のテストを確認する。既存の CUDA 環境を無断で入れ替えない。
+
+pip のない uv 環境では、上記の torch と torchvision を `uv pip install --python .\.venv\Scripts\python.exe` に同じバージョンとインデックスを指定して導入する。その後、`uv pip install --python .\.venv\Scripts\python.exe -e ".[dev,train]" ruff` で不足分を補う。
 
 ### main に推奨する保護
 

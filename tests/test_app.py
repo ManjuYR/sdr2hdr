@@ -499,12 +499,14 @@ class AppTests(unittest.TestCase):
             )
             with (
                 mock.patch("sdr2hdr.app.TorchMapEnhancer") as enhancer_cls,
+                mock.patch("sdr2hdr.app.ensure_rtx_video_available") as check_available,
                 mock.patch("sdr2hdr.app.RtxVideoUpscaler", FakeRtxUpscaler),
             ):
                 enhancer_cls.return_value = HeuristicEnhancer()
                 result = run_conversion(request, callbacks=ConversionCallbacks())
 
             self.assertFalse(result.cancelled)
+            check_available.assert_called_once()
             # Exactly one nvvfx session for the whole job, reused per frame -
             # this is what prevents NGX from re-bootstrapping (and spawning
             # nvngx_update.exe) on every frame or chunk.

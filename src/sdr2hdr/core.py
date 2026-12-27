@@ -209,7 +209,7 @@ def _torch_compile_available() -> bool:
     if not hasattr(torch, "compile"):
         return False
     try:
-        major, minor = int(torch.__version__.split(".")[0]), int(torch.__version__.split(".")[1])
+        major, _minor = int(torch.__version__.split(".")[0]), int(torch.__version__.split(".")[1])
         return major >= 2
     except (ValueError, IndexError):
         return False

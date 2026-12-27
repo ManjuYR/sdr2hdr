@@ -22,7 +22,6 @@ from sdr2hdr.app import (
     SCALER_OPTIONS,
     TONE_DIFFUSE_WHITE,
     UPSCALE_ENGINE_OPTIONS,
-    X265_PROFILE_DEFAULTS,
     build_output_path,
     default_encoder_for_platform,
     run_conversion,

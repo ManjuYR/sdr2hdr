@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import math
+import warnings
 from pathlib import Path
+from zipfile import ZipFile
 
+import cv2
+import numpy as np
 import torch
 from torch import nn
 from torch.optim import AdamW
@@ -11,7 +17,9 @@ from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
+from sdr2hdr.constants import LUMA_B, LUMA_G, LUMA_R
 from sdr2hdr.dataset import HDRSDRPairDataset
+from sdr2hdr.files import staged_file
 from sdr2hdr.model import EnhancementUNet
 
 
@@ -20,6 +28,9 @@ def resolve_training_device(requested: str) -> torch.device:
         return torch.device(requested)
     if torch.cuda.is_available():
         return torch.device("cuda")
+    xpu = getattr(torch, "xpu", None)
+    if xpu is not None and xpu.is_available():
+        return torch.device("xpu")
     mps = getattr(torch.backends, "mps", None)
     if mps is not None and torch.backends.mps.is_available():
         return torch.device("mps")
@@ -35,15 +46,24 @@ def total_variation_loss(tensor: torch.Tensor) -> torch.Tensor:
 def split_train_val_indices(paths: list[Path], val_fraction: float = 0.1) -> tuple[list[int], list[int]]:
     """Split samples by source video so near-duplicate frames and degradation
     variants of the same clip never land in both train and val."""
+    if not 0.0 < val_fraction < 1.0:
+        raise ValueError("Validation fraction must be between zero and one.")
     groups: dict[str, list[int]] = {}
     for index, path in enumerate(paths):
-        key = path.name.split("_frame_")[0]
+        key = path.stem.rsplit("_frame_", 1)[0]
         groups.setdefault(key, []).append(index)
     keys = sorted(groups)
     if len(keys) < 2:
-        indices = list(range(len(paths)))
-        val_size = max(1, len(indices) // 10)
-        return indices[:-val_size] or indices, indices[-val_size:]
+        # Keep every degradation of the same frame on one side. A single
+        # sample cannot be used as both training and validation data.
+        groups.clear()
+        for index, path in enumerate(paths):
+            _, _, frame = path.stem.rpartition("_frame_")
+            groups.setdefault(frame.split("_", 1)[0], []).append(index)
+        keys = sorted(groups)
+        if len(keys) < 2:
+            raise ValueError("Training requires at least two distinct source frames.")
+        warnings.warn("One source video: validation is a held-out tail, not independent footage.", stacklevel=2)
     val_count = min(len(keys) - 1, max(1, round(len(keys) * val_fraction)))
     val_keys = set(keys[-val_count:])
     train_indices = [index for key in keys if key not in val_keys for index in groups[key]]
@@ -51,13 +71,41 @@ def split_train_val_indices(paths: list[Path], val_fraction: float = 0.1) -> tup
     return train_indices, val_indices
 
 
+def _split_signature(paths: list[Path], val_indices: list[int]) -> str:
+    """Detect changed samples or validation membership without inflating the arrays."""
+    validation = set(val_indices)
+    digest = hashlib.sha256()
+    normalization = None
+    for index, path in enumerate(paths):
+        with ZipFile(path) as archive:
+            parts = sorted((entry.filename, entry.file_size, entry.CRC) for entry in archive.infolist())
+            # Legacy pairs may lack the tag. For tagged pairs, do not train
+            # contradictory targets normalized to different peak luminances.
+            if "peak_nits.npy" in archive.namelist():
+                with archive.open("peak_nits.npy") as member:
+                    peak = np.load(member, allow_pickle=False)
+                if peak.shape != () or peak.dtype.kind not in "fiu" or not 0 < float(peak) <= 10000:
+                    raise ValueError(f"Invalid peak_nits in training pair: {path}")
+                if normalization is not None and not math.isclose(float(peak), normalization, rel_tol=1e-6):
+                    raise ValueError("Mixed peak_nits in training data. Prepare all pairs with the same --peak-nits.")
+                normalization = float(peak)
+        digest.update(repr((path.name, index in validation, parts)).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _init_worker(worker_id: int) -> None:
+    # Each worker is already a separate process. Limit only its OpenCV pool.
+    cv2.setNumThreads(1)
+
+
 def _compute_luma(frame: torch.Tensor) -> torch.Tensor:
-    return frame[:, 0:1] * 0.2627 + frame[:, 1:2] * 0.6780 + frame[:, 2:3] * 0.0593
+    return frame[:, 0:1] * LUMA_R + frame[:, 1:2] * LUMA_G + frame[:, 2:3] * LUMA_B
 
 
 def _compute_heuristic_base_maps(sdr_linear: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     sdr_luma = torch.clamp(_compute_luma(sdr_linear), 0.0, 1.0)
-    smooth = torch.nn.functional.avg_pool2d(sdr_luma, 11, stride=1, padding=5)
+    padded = torch.nn.functional.pad(sdr_luma, (5, 5, 5, 5), mode="replicate")
+    smooth = torch.nn.functional.avg_pool2d(padded, 11, stride=1)
     detail = torch.clamp(sdr_luma - smooth, -0.2, 0.2)
     base_exp = torch.clamp((sdr_luma - 0.55) / 0.45, 0.0, 1.0)
     base_con = torch.clamp(torch.abs(detail) * 6.0, 0.0, 1.0)
@@ -86,12 +134,17 @@ def compute_loss(
     sdr_luma = torch.clamp(_compute_luma(sdr_linear), 0.0, 1.0)
     pred_tone = sdr_luma + pred_exp_abs * (1.0 - sdr_luma)
     tgt_tone = sdr_luma + tgt_exp_abs * (1.0 - sdr_luma)
-    protected_weight = 1.0 + torch.clamp(tgt_pro, min=0.0) * 1.5
+    # Protection targets are signed residuals too. Weight using the
+    # reconstructed absolute protection, including the neutral base map.
+    chroma = sdr_linear.amax(dim=1, keepdim=True) - sdr_linear.amin(dim=1, keepdim=True)
+    base_pro = (1.0 - chroma * 1.2).clamp(0, 1)
+    protection = (base_pro + tgt_pro).clamp(0, 1)
+    protected_weight = 1.0 + protection * 1.5
     overdrive = torch.clamp(pred_exp - tgt_exp, min=0.0)
     weighted_confidence = confidence * region_weight
     l_exp = (weighted_confidence * protected_weight * torch.abs(pred_exp - tgt_exp)).mean()
     l_exp = l_exp + (protected_weight * overdrive).mean() * 0.5
-    l_con = (weighted_confidence * (1.0 + torch.clamp(tgt_pro, min=0.0)) * torch.abs(pred_con - tgt_con)).mean()
+    l_con = (weighted_confidence * (1.0 + protection) * torch.abs(pred_con - tgt_con)).mean()
     l_pro = torch.abs(pred_pro - tgt_pro).mean()
     l_tone = torch.abs(pred_tone - tgt_tone).mean()
     l_memory = (memory_color_mask * torch.abs(pred_exp_abs - tgt_exp_abs)).mean()
@@ -128,21 +181,27 @@ def main() -> int:
     parser.add_argument("--resume", help="Path to a last.pt checkpoint to resume training from")
     args = parser.parse_args()
 
+    if args.epochs <= 0 or args.batch_size <= 0 or args.num_workers < 0 or args.patch_size < 32:
+        parser.error("Use positive epochs/batches, patch size >= 32, and nonnegative workers.")
+    if not math.isfinite(args.lr) or args.lr <= 0:
+        parser.error("Learning rate must be finite and positive.")
     torch.manual_seed(args.seed)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    writer = SummaryWriter(log_dir=str(output_dir / "tensorboard"))
 
     train_source = HDRSDRPairDataset(args.data_dir, patch_size=args.patch_size, training=True, seed=args.seed)
     val_source = HDRSDRPairDataset(args.data_dir, patch_size=args.patch_size, training=False, seed=args.seed)
     train_indices, val_indices = split_train_val_indices(train_source.paths, args.val_fraction)
+    split_signature = _split_signature(train_source.paths, val_indices)
     train_dataset = Subset(train_source, train_indices)
     val_dataset = Subset(val_source, val_indices)
 
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
-
     device = resolve_training_device(args.device)
+    generator = torch.Generator()
+    loader_args = dict(batch_size=args.batch_size, num_workers=args.num_workers, pin_memory=device.type == "cuda",
+                       worker_init_fn=_init_worker)
+    train_loader = DataLoader(train_dataset, shuffle=True, generator=generator, **loader_args)
+    val_loader = DataLoader(val_dataset, shuffle=False, **loader_args)
     model = EnhancementUNet().to(device)
     optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     warmup = LinearLR(optimizer, start_factor=0.2, total_iters=3)
@@ -153,70 +212,95 @@ def main() -> int:
     best_val = float("inf")
     start_epoch = 0
     if args.resume:
-        checkpoint = torch.load(args.resume, map_location=device)
+        checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+        if checkpoint.get("seed", args.seed) != args.seed:
+            raise ValueError("Use the original --seed when resuming training.")
         model.load_state_dict(checkpoint["model"])
         if "optimizer" in checkpoint:
             optimizer.load_state_dict(checkpoint["optimizer"])
         if "scheduler" in checkpoint:
             scheduler.load_state_dict(checkpoint["scheduler"])
-        if "scaler" in checkpoint:
+        # CPU checkpoints contain an empty scaler state. CUDA initializes
+        # a fresh scale when continuing from one of these checkpoints.
+        if amp_enabled and checkpoint.get("scaler"):
             scaler.load_state_dict(checkpoint["scaler"])
         start_epoch = int(checkpoint.get("epoch", -1)) + 1
         best_val = float(checkpoint.get("best_val", checkpoint.get("val_loss", float("inf"))))
+        if (checkpoint.get("split_signature", split_signature) != split_signature
+                or checkpoint.get("patch_size", args.patch_size) != args.patch_size):
+            warnings.warn("Training data, validation split or patch size changed. Resetting best validation loss.")
+            best_val = float("inf")
+        if "scheduler" in checkpoint and cosine.T_max != max(1, args.epochs - 3):
+            # A longer run would otherwise pass the old minimum and increase
+            # the LR again. Retain the completed step on the new cosine curve.
+            warnings.warn("Epoch budget changed. Adjusting the remaining cosine schedule.")
+            cosine.T_max = max(1, args.epochs - 3)
+            if start_epoch >= 3 and start_epoch < args.epochs:
+                factor = 0.5 * (1 + math.cos(math.pi * (start_epoch - 3) / cosine.T_max))
+                for group, base in zip(optimizer.param_groups, cosine.base_lrs):
+                    group["lr"] = base * factor
 
-    for epoch in range(start_epoch, args.epochs):
-        model.train()
-        train_loss = 0.0
-        for batch in tqdm(train_loader, desc=f"train {epoch+1}/{args.epochs}"):
-            sdr_linear = batch["sdr_linear"].to(device)
-            device_batch = {key: value.to(device) for key, value in batch.items()}
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type=device.type, enabled=amp_enabled):
-                pred = model(sdr_linear)
-                loss, _ = compute_loss(pred, device_batch)
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            scaler.step(optimizer)
-            scaler.update()
-            train_loss += float(loss.detach().cpu())
-        scheduler.step()
+    if start_epoch >= args.epochs:
+        parser.error("--epochs must exceed the last completed epoch in the checkpoint.")
 
-        model.eval()
-        val_loss = 0.0
-        val_components: dict[str, float] = {}
-        with torch.no_grad():
-            for batch in tqdm(val_loader, desc=f"val {epoch+1}/{args.epochs}"):
-                sdr_linear = batch["sdr_linear"].to(device)
-                device_batch = {key: value.to(device) for key, value in batch.items()}
-                pred = model(sdr_linear)
-                loss, losses = compute_loss(pred, device_batch)
-                val_loss += float(loss.detach().cpu())
-                for name, value in losses.items():
-                    val_components[name] = val_components.get(name, 0.0) + float(value.detach().cpu())
-        train_loss /= max(len(train_loader), 1)
-        val_loss /= max(len(val_loader), 1)
-        writer.add_scalar("loss/train", train_loss, epoch)
-        writer.add_scalar("loss/val", val_loss, epoch)
-        writer.add_scalar("lr", optimizer.param_groups[0]["lr"], epoch)
-        for name, total_value in val_components.items():
-            writer.add_scalar(f"loss_component/{name}", total_value / max(len(val_loader), 1), epoch)
-        if val_loss < best_val:
-            best_val = val_loss
-            torch.save({"model": model.state_dict(), "epoch": epoch, "val_loss": val_loss}, output_dir / "best.pt")
-        torch.save(
-            {
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
-                "scaler": scaler.state_dict(),
-                "epoch": epoch,
-                "best_val": best_val,
-            },
-            output_dir / "last.pt",
-        )
+    def transfer(batch):
+        return {key: value.to(device, non_blocking=amp_enabled)
+                for key, value in batch.items() if key != "hdr_linear"}
 
-    writer.close()
+    with SummaryWriter(log_dir=str(output_dir / "tensorboard")) as writer:
+        for epoch in range(start_epoch, args.epochs):
+            train_source.set_epoch(epoch)
+            generator.manual_seed(args.seed + epoch)
+            model.train()
+            lr = optimizer.param_groups[0]["lr"]
+            train_loss = 0.0
+            for batch in tqdm(train_loader, desc=f"train {epoch+1}/{args.epochs}"):
+                inputs = transfer(batch)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device_type=device.type, enabled=amp_enabled):
+                    pred = model(inputs["sdr_linear"])
+                # Small residuals, weights and the loss reduction stay FP32.
+                loss, _ = compute_loss(pred.float(), inputs)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("Training loss is not finite.")
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0, error_if_nonfinite=not amp_enabled)
+                scaler.step(optimizer)
+                scaler.update()
+                train_loss += float(loss.detach()) * len(pred)
+            scheduler.step()
+
+            model.eval()
+            val_loss = 0.0
+            val_components: dict[str, float] = {}
+            with torch.inference_mode():
+                for batch in tqdm(val_loader, desc=f"val {epoch+1}/{args.epochs}"):
+                    inputs = transfer(batch)
+                    pred = model(inputs["sdr_linear"])
+                    loss, losses = compute_loss(pred, inputs)
+                    val_loss += float(loss) * len(pred)
+                    for name, value in losses.items():
+                        val_components[name] = val_components.get(name, 0.0) + float(value) * len(pred)
+            train_loss /= len(train_dataset)
+            val_loss /= len(val_dataset)
+            if not math.isfinite(val_loss):
+                raise FloatingPointError("Validation loss is not finite.")
+            writer.add_scalar("loss/train", train_loss, epoch)
+            writer.add_scalar("loss/val", val_loss, epoch)
+            writer.add_scalar("lr", lr, epoch)
+            for name, total_value in val_components.items():
+                writer.add_scalar(f"loss_component/{name}", total_value / len(val_dataset), epoch)
+            payload = {"model": model.state_dict(), "epoch": epoch, "seed": args.seed,
+                       "split_signature": split_signature, "patch_size": args.patch_size,
+                       "train_loss": train_loss, "val_loss": val_loss}
+            if val_loss < best_val:
+                best_val = val_loss
+                with staged_file(output_dir / "best.pt") as path:
+                    torch.save(payload, path)
+            with staged_file(output_dir / "last.pt") as path:
+                torch.save({**payload, "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+                            "scaler": scaler.state_dict(), "best_val": best_val}, path)
     return 0
 
 

@@ -4,21 +4,93 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  quality:
+    name: Lint and wheel
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.11"
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install ruff build
+      - run: python -m ruff check --select E9,F src scripts tests
+      - run: python -m build --wheel
+
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+            pyav: "av==14.2.0"
+          - os: ubuntu-latest
+            python: "3.13"
+            pyav: "av>=14.2"
+          - os: windows-latest
+            python: "3.13"
+            pyav: "av>=14.2"
+    env:
+      OMP_NUM_THREADS: "2"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
           cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg tk
-      - name: Install CPU-only torch
-        run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg tk xvfb xauth
+      - name: Install FFmpeg on Windows
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+      - run: ffmpeg -version
+      - run: ffprobe -version
+      # The bundled model and export path still require torch.jit.script.
+      - name: Install the tested CPU-only TorchScript dependencies
+        run: python -m pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu
       - name: Install package
-        run: pip install -e ".[dev,train]"
-      - name: Run tests
-        run: python -m pytest tests -q
+        run: python -m pip install -e ".[dev,train]" "${{ matrix.pyav }}"
+      - name: Run tests (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m pytest tests -q -rs
+      - name: Verify with the local PowerShell entry point (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install ruff build
+          ./scripts/verify.ps1 -Python (Get-Command python -CommandType Application | Select-Object -First 1).Source
+
+  required:
+    name: ci-required
+    needs: [quality, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to succeed
+        env:
+          QUALITY: ${{ needs.quality.result }}
+          TEST: ${{ needs.test.result }}
+        run: test "$QUALITY" = success && test "$TEST" = success

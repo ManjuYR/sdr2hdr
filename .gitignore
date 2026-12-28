@@ -28,6 +28,7 @@ training_runs/
 .vscode/
 
 # Local tooling
+.codex-state/
 .claude/
 train_hdr_model.bat
 train_hdr_model_recommended.bat

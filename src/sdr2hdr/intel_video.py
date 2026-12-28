@@ -1,18 +1,22 @@
 from __future__ import annotations
 
-import subprocess
-from pathlib import Path
+from math import ceil
+from typing import TYPE_CHECKING
 
+import cv2
 import numpy as np
-import torch
+
+if TYPE_CHECKING:
+    import torch
+
+from sdr2hdr._omz import load_model
 
 INTEL_SR_DEVICE_OPTIONS = ("AUTO", "CPU", "GPU")
 INTEL_SR_MODEL_OPTIONS = ("sr-1032", "sr-1033")
 
-_MODEL_MAP = {
-    "sr-1032": ("single-image-super-resolution-1032", 4),
-    "sr-1033": ("single-image-super-resolution-1033", 3),
-}
+_SCALES = {"sr-1032": 4, "sr-1033": 3}
+_TILE = 256
+_HALO = 16  # LR pixels, wider than either model's receptive radius.
 
 
 def ensure_openvino_available() -> None:
@@ -25,168 +29,107 @@ def ensure_openvino_available() -> None:
         ) from exc
 
 
-def _model_cache_dir() -> Path:
-    return Path.home() / ".cache" / "sdr2hdr" / "intel_models"
-
-
-def _find_or_download_model(full_name: str) -> str:
-    """Return the path to the model ``.xml`` file.
-
-    Downloads the model from the Open Model Zoo when it is not already cached
-    under ``~/.cache/sdr2hdr/intel_models``.
-    """
-    cache_dir = _model_cache_dir()
-    for precision in ("FP16", "FP32"):
-        xml = cache_dir / "intel" / full_name / precision / f"{full_name}.xml"
-        if xml.exists():
-            return str(xml)
-
-    # Attempt automatic download via omz_downloader (ships with openvino-dev).
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        subprocess.run(
-            [
-                "omz_downloader",
-                "--name",
-                full_name,
-                "--output_dir",
-                str(cache_dir),
-                "--precision",
-                "FP16",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError as exc:
-        raise ValueError(
-            f"Model '{full_name}' not found and omz_downloader is not installed. "
-            "Install it with 'pip install openvino-dev' or download the model manually to "
-            f"{cache_dir}/intel/{full_name}/FP16/{full_name}.xml"
-        ) from exc
-    except subprocess.CalledProcessError as exc:
-        raise ValueError(
-            f"Failed to download model '{full_name}': {exc.stderr.strip()}"
-        ) from exc
-
-    xml = cache_dir / "intel" / full_name / "FP16" / f"{full_name}.xml"
-    if not xml.exists():
-        raise ValueError(
-            f"Model download succeeded but '{xml}' was not created. "
-            "Check the Open Model Zoo output for details."
-        )
-    return str(xml)
-
-
 class OpenVINOUpscaler:
-    """Wraps an Intel OpenVINO super-resolution model for video frame upscaling.
-
-    Uses Intel's Open Model Zoo ``single-image-super-resolution`` models which
-    accept two inputs:
-
-    1. The low-resolution BGR image.
-    2. A bicubic interpolation of that image at the target resolution.
-
-    The bicubic input is computed internally so callers only need to supply the
-    original decoded frame, exactly like :class:`RtxVideoUpscaler`.
-    """
+    """Infer on native SDR samples with one reusable, bounded OpenVINO request."""
 
     def __init__(
-        self,
-        output_width: int,
-        output_height: int,
-        model: str = "sr-1032",
-        device: str = "AUTO",
+        self, output_width: int, output_height: int, model: str = "sr-1032", device: str = "AUTO",
     ) -> None:
+        if model not in _SCALES or device not in INTEL_SR_DEVICE_OPTIONS:
+            raise ValueError(f"Unsupported OpenVINO SR configuration: {model}, {device}")
         ensure_openvino_available()
         import openvino as ov
 
-        if model not in _MODEL_MAP:
-            raise ValueError(f"Unknown Intel SR model: {model}. Choose from: {', '.join(_MODEL_MAP)}")
+        self._core = ov.Core()
+        self._model = self._core.read_model(*load_model(model.removeprefix("sr-")))
+        self._device = device
+        self._scale = _SCALES[model]
+        self._width, self._height = output_width, output_height
+        self._shape = None
+        self._request = None
 
-        full_name, self._scale_factor = _MODEL_MAP[model]
-        model_xml = _find_or_download_model(full_name)
+    def _compile(self, h: int, w: int) -> None:
+        if self._shape == (h, w):
+            return
+        if self._model is None:
+            raise RuntimeError("OpenVINO session is closed")
+        # OMZ names these inputs '0' and '1'. Port order is not guaranteed.
+        self._model.reshape({"0": [1, 3, h, w], "1": [1, 3, h * self._scale, w * self._scale]})
+        compiled = self._core.compile_model(self._model, self._device, {"PERFORMANCE_HINT": "LATENCY"})
+        self._request = compiled.create_infer_request()
+        self._shape = (h, w)
 
-        core = ov.Core()
-        ov_model = core.read_model(model_xml)
+    def _infer(self, tile: np.ndarray) -> np.ndarray:
+        # Both inputs are BGR, float [0,255]. Normalization is IN the graph.
+        # Use request-owned buffers to avoid a second copy of NCHW inputs.
+        assert self._request is not None
+        enlarged = cv2.resize(tile, None, fx=self._scale, fy=self._scale, interpolation=cv2.INTER_CUBIC)
+        np.clip(enlarged, 0, 255, out=enlarged)
+        self._request.get_tensor("0").data[0] = tile.transpose(2, 0, 1)
+        self._request.get_tensor("1").data[0] = enlarged.transpose(2, 0, 1)
+        self._request.infer(share_outputs=True)
+        return self._request.get_output_tensor().data[0].transpose(1, 2, 0)
 
-        # Reshape the model to the actual video dimensions.
-        input_h = output_height // self._scale_factor
-        input_w = output_width // self._scale_factor
-        inputs = ov_model.inputs
-        new_shapes: dict[str, list[int]] = {}
-        # Input 0 = low-resolution image (1, 3, H/scale, W/scale)
-        # Input 1 = bicubic-upscaled  image (1, 3, H, W)
-        new_shapes[inputs[0].get_any_name()] = [1, 3, input_h, input_w]
-        new_shapes[inputs[1].get_any_name()] = [1, 3, output_height, output_width]
-        ov_model.reshape(new_shapes)
-
-        self._compiled = core.compile_model(ov_model, device)
-        self._output_width = output_width
-        self._output_height = output_height
-        self._input_h = input_h
-        self._input_w = input_w
-
-    # ------------------------------------------------------------------
-    # Public API (mirrors RtxVideoUpscaler)
-    # ------------------------------------------------------------------
+    def _upscale_bgr(self, frame: np.ndarray) -> np.ndarray:
+        if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype not in (np.uint8, np.uint16):
+            raise ValueError("Expected a uint8 or uint16 BGR image.")
+        h, w = frame.shape[:2]
+        if min(h, w) <= 0 or h > self._height or w > self._width:
+            raise ValueError("Intel SR requires a nonempty input no larger than the output.")
+        # Balance tiles so a 257-pixel frame does not compute two 256-wide tiles.
+        th, tw = (ceil(size / ceil(size / _TILE)) for size in (h, w))
+        halo, s = _HALO, self._scale
+        self._compile(th + 2 * halo, tw + 2 * halo)
+        padded = cv2.copyMakeBorder(frame, halo, halo, halo, halo, cv2.BORDER_REFLECT_101)
+        out = np.empty((self._height, self._width, 3), np.float32)
+        # Fractional target sizes must have a single sampling phase across
+        # all tiles. Precompute positions in the native SR output lattice.
+        sx, sy = w * s / self._width, h * s / self._height
+        xs = ((np.arange(self._width) + 0.5) * sx - 0.5).astype(np.float32)
+        ys = ((np.arange(self._height) + 0.5) * sy - 0.5).astype(np.float32)
+        for row in range(0, h, th):
+            y = min(row, h - th)
+            y0, y1 = row * self._height // h, (y + th) * self._height // h
+            for col in range(0, w, tw):
+                x = min(col, w - tw)
+                x0, x1 = col * self._width // w, (x + tw) * self._width // w
+                tile = padded[y:y + th + 2 * halo, x:x + tw + 2 * halo].astype(np.float32)
+                if frame.dtype == np.uint16:
+                    tile *= 255 / 65535
+                result = self._infer(tile)
+                if sx.is_integer() and sy.is_integer() and s % sx == s % sy == 0:
+                    a, b = (row - y + halo) * s, (col - x + halo) * s
+                    native = result[a:a + int((y1 - y0) * sy), b:b + int((x1 - x0) * sx)]
+                    sample = native if sx == sy == 1 else cv2.resize(
+                        native, (x1 - x0, y1 - y0), interpolation=cv2.INTER_AREA
+                    )
+                else:
+                    if max(sx, sy) > 1:
+                        # Suppress aliases before resampling below native size.
+                        sig_x = max(0.01, max(sx * sx - 1, 0) ** 0.5 * 0.45)
+                        sig_y = max(0.01, max(sy * sy - 1, 0) ** 0.5 * 0.45)
+                        result = cv2.GaussianBlur(result, (0, 0), sig_x, sigmaY=sig_y)
+                    grid = np.meshgrid(xs[x0:x1] - (x - halo) * s, ys[y0:y1] - (y - halo) * s)
+                    sample = cv2.remap(result, *grid, interpolation=cv2.INTER_CUBIC)
+                out[y0:y1, x0:x1] = sample
+        if not np.isfinite(out).all():
+            raise RuntimeError("OpenVINO produced non-finite SDR values.")
+        return np.clip(out, 0, 1, out=out)
 
     def upscale(self, frame_bgr8: np.ndarray) -> np.ndarray:
-        """Upscale a BGR uint8 frame and return a BGR uint8 numpy array."""
-        import cv2
-
-        lr_blob, bicubic_blob = self._prepare_inputs(frame_bgr8, cv2)
-        output = self._infer(lr_blob, bicubic_blob)
-
-        # NCHW BGR float [0,1] → HWC BGR uint8
-        out_frame = output[0].transpose(1, 2, 0)
-        return np.clip(out_frame * 255.0, 0, 255).astype(np.uint8)
+        value = self._upscale_bgr(frame_bgr8)
+        return np.rint(value * np.iinfo(frame_bgr8.dtype).max).astype(frame_bgr8.dtype)
 
     def upscale_tensor(self, frame_bgr8: np.ndarray) -> torch.Tensor:
-        """Upscale and return an HWC RGB float32 ``[0, 1]`` :class:`torch.Tensor`.
+        import torch
 
-        The tensor lives on the CPU.  When the downstream processor runs on an
-        Intel XPU it will move the tensor there inside
-        ``process_frame_tensor``.
-        """
-        import cv2
-
-        lr_blob, bicubic_blob = self._prepare_inputs(frame_bgr8, cv2)
-        output = self._infer(lr_blob, bicubic_blob)
-
-        # NCHW BGR → HWC RGB float32
-        out = output[0].transpose(1, 2, 0)
-        out = np.ascontiguousarray(out[..., ::-1])  # BGR → RGB
-        return torch.from_numpy(out).clamp(0.0, 1.0)
+        return torch.from_numpy(np.ascontiguousarray(self._upscale_bgr(frame_bgr8)[..., ::-1]))
 
     def close(self) -> None:
-        self._compiled = None  # type: ignore[assignment]
+        self._request = self._shape = self._model = self._core = None
 
     def __enter__(self) -> "OpenVINOUpscaler":
         return self
 
-    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> bool:
+    def __exit__(self, *args: object) -> None:
         self.close()
-        return False
-
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
-
-    def _prepare_inputs(self, frame_bgr8: np.ndarray, cv2: object) -> tuple[np.ndarray, np.ndarray]:
-        resize = getattr(cv2, "resize")
-        INTER_AREA = getattr(cv2, "INTER_AREA")
-        INTER_CUBIC = getattr(cv2, "INTER_CUBIC")
-
-        lr = resize(frame_bgr8, (self._input_w, self._input_h), interpolation=INTER_AREA)
-        lr_blob: np.ndarray = lr.astype(np.float32).transpose(2, 0, 1)[np.newaxis] / 255.0
-
-        bicubic = resize(frame_bgr8, (self._output_width, self._output_height), interpolation=INTER_CUBIC)
-        bicubic_blob: np.ndarray = bicubic.astype(np.float32).transpose(2, 0, 1)[np.newaxis] / 255.0
-
-        return lr_blob, bicubic_blob
-
-    def _infer(self, lr_blob: np.ndarray, bicubic_blob: np.ndarray) -> np.ndarray:
-        assert self._compiled is not None
-        result = self._compiled({0: lr_blob, 1: bicubic_blob})
-        return result[self._compiled.output(0)]

@@ -1,15 +1,25 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
-import subprocess
+import hashlib
+import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from sdr2hdr.review import REC2020_TO_REC709, linear_to_srgb, pq_to_relative_linear
+from sdr2hdr.color import REC2020_TO_REC709, pq_to_nits
+from sdr2hdr.files import file_state, publish_file
+from sdr2hdr.io import (
+    abort_process,
+    ffprobe_video,
+    finalize_process,
+    open_decoder,
+    read_frame,
+    start_stderr_drain,
+)
 
 
 @dataclass(frozen=True)
@@ -27,31 +37,6 @@ DEGRADATION_PROFILES = {
     "compressed": SDRDegradationProfile(0.94, 1.15, 1.12, 0.88, -0.01),
     "night": SDRDegradationProfile(0.88, 1.08, 1.35, 0.82, -0.03),
 }
-
-
-def extract_raw_frames(input_path: str, output_dir: Path, pix_fmt: str, sample_every: int) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-i",
-        input_path,
-        "-vf",
-        f"select='not(mod(n\\,{sample_every}))'",
-        "-vsync",
-        "0",
-        "-pix_fmt",
-        pix_fmt,
-        str(output_dir / "frame_%06d.png"),
-    ]
-    subprocess.run(cmd, check=True)
-
-
-def srgb_to_linear(frame: np.ndarray) -> np.ndarray:
-    frame = np.clip(frame, 0.0, 1.0)
-    return np.where(frame <= 0.04045, frame / 12.92, ((frame + 0.055) / 1.055) ** 2.4)
 
 
 def _apply_color_temperature(frame_709_linear: np.ndarray, warmth_shift: float) -> np.ndarray:
@@ -77,6 +62,8 @@ def _apply_sdr_degradation(
     exposure = frame / white * profile.exposure_bias
     shoulder = np.power(np.clip(exposure, 0.0, None), np.clip(profile.shoulder_strength, 0.8, 1.6))
     mapped = shoulder / (1.0 + shoulder)
+    if profile == DEGRADATION_PROFILES["clipped"]:
+        mapped = np.minimum(mapped * 2.0, 1.0)
     if profile.toe_strength != 1.0:
         mapped = np.power(np.clip(mapped, 0.0, 1.0), np.clip(profile.toe_strength, 0.7, 1.6))
     mapped = np.clip(mapped, 0.0, 1.0)
@@ -95,44 +82,45 @@ def tone_map_hdr_linear_to_sdr_linear(
     profile_name: str = "natural",
     variant_seed: int = 0,
 ) -> np.ndarray:
-    luma = np.clip(
-        0.2126 * frame_709_linear[..., 0]
-        + 0.7152 * frame_709_linear[..., 1]
-        + 0.0722 * frame_709_linear[..., 2],
-        0.0,
-        None,
-    )
-    white = max(float(np.percentile(luma, 99.7)), 0.5)
-    exposed = frame_709_linear / white
-    mapped = exposed / (1.0 + exposed)
-    degraded = _apply_sdr_degradation(mapped, DEGRADATION_PROFILES[profile_name], variant_seed)
-    srgb = linear_to_srgb(np.clip(degraded, 0.0, 1.0))
-    return srgb_to_linear(srgb).astype(np.float32)
+    # One exposure/shoulder in linear BT.709. Do not apply a second
+    # percentile normalization or an sRGB round trip to already-linear data.
+    return _apply_sdr_degradation(frame_709_linear, DEGRADATION_PROFILES[profile_name], variant_seed)
 
 
-def convert_frame_to_npz(
-    hdr_frame_path: Path,
-    output_path: Path,
-    peak_nits: float,
-    profile_name: str = "natural",
-    variant_seed: int = 0,
-) -> None:
-    hdr_bgr16 = cv2.imread(str(hdr_frame_path), cv2.IMREAD_UNCHANGED)
-    if hdr_bgr16 is None:
-        raise RuntimeError(f"failed to read HDR frame: {hdr_frame_path}")
-    hdr_rgb16 = cv2.cvtColor(hdr_bgr16, cv2.COLOR_BGR2RGB)
-    hdr_2020_linear = pq_to_relative_linear(hdr_rgb16.astype(np.float32) / 65535.0, peak_nits=peak_nits)
-    hdr_709_linear = np.clip(np.tensordot(hdr_2020_linear, REC2020_TO_REC709.T, axes=1), 0.0, 1.5)
-    sdr_linear = tone_map_hdr_linear_to_sdr_linear(
-        hdr_709_linear,
-        profile_name=profile_name,
-        variant_seed=variant_seed,
-    )
-    np.savez_compressed(
-        output_path,
-        sdr_linear=sdr_linear.astype(np.float16),
-        hdr_linear=hdr_709_linear.astype(np.float16),
-    )
+def _prepare_video(
+    source: Path, out_dir: Path, sample_every: int, peak_nits: float, profiles: list[str], variants: int,
+) -> int:
+    info = ffprobe_video(str(source))
+    if (info.color_transfer != "smpte2084" or info.color_primaries != "bt2020"
+            or (not info.rgb and info.color_space != "bt2020nc") or not info.high_depth):
+        raise ValueError("expected tagged high-bit-depth PQ/BT.2020 RGB or non-constant luminance YCbCr")
+    if max(info.width, info.height) > 16384 or info.width * info.height > 35_651_584:
+        raise ValueError("input exceeds the supported picture size")
+    source_id = hashlib.sha256(source.name.encode("utf-8")).hexdigest()[:12]
+    process = open_decoder(str(source), info, sample_every=sample_every)
+    count = 0
+    try:
+        start_stderr_drain(process)
+        while (frame := read_frame(process, info.width, info.height, True)) is not None:
+            count += 1
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 65535
+            linear = pq_to_nits(rgb) / peak_nits
+            hdr = np.clip(cv2.transform(linear, REC2020_TO_REC709), 0.0, 1.5)
+            hdr_half = hdr.astype(np.float16)
+            for profile in profiles:
+                for variant in range(variants):
+                    key = f"{source_id}/{count}/{profile}/{variant}".encode()
+                    seed = int.from_bytes(hashlib.sha256(key).digest()[:8], "big")
+                    sdr = tone_map_hdr_linear_to_sdr_linear(hdr, profile, seed)
+                    name = f"{source.stem[:80]}_frame_{count:06d}_{profile}_v{variant:02d}_{source_id}.npz"
+                    np.savez_compressed(out_dir / name, sdr_linear=sdr.astype(np.float16), hdr_linear=hdr_half,
+                                        peak_nits=peak_nits, source_frame=(count - 1) * sample_every)
+        finalize_process(process, "HDR decoder")
+    finally:
+        abort_process(process)
+    if not count:
+        raise ValueError("no frames decoded")
+    return count * len(profiles) * variants
 
 
 def main() -> int:
@@ -151,32 +139,45 @@ def main() -> int:
 
     input_dir = Path(args.input_dir)
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     profile_names = [name.strip() for name in args.degradation_profiles.split(",") if name.strip()]
     unknown_profiles = [name for name in profile_names if name not in DEGRADATION_PROFILES]
     if unknown_profiles:
         raise ValueError(f"unknown degradation profile(s): {', '.join(unknown_profiles)}")
 
-    with tempfile.TemporaryDirectory(prefix="sdr2hdr-train-") as temp_dir:
-        temp_root = Path(temp_dir)
-        for video_path in sorted(input_dir.iterdir()):
-            if not video_path.is_file():
-                continue
-            hdr_frames_dir = temp_root / f"{video_path.stem}_hdr_frames"
-            extract_raw_frames(str(video_path), hdr_frames_dir, "rgb48le", args.sample_every)
-            for hdr_frame_path in sorted(hdr_frames_dir.glob("frame_*.png")):
-                for profile_name in profile_names:
-                    for variant_index in range(max(args.variants_per_profile, 1)):
-                        output_path = out_dir / f"{video_path.stem}_{hdr_frame_path.stem}_{profile_name}_v{variant_index:02d}.npz"
-                        seed_source = f"{video_path.stem}|{hdr_frame_path.stem}|{profile_name}|{variant_index}"
-                        seed = sum(seed_source.encode("utf-8")) & 0xFFFFFFFF
-                        convert_frame_to_npz(
-                            hdr_frame_path,
-                            output_path,
-                            peak_nits=args.peak_nits,
-                            profile_name=profile_name,
-                            variant_seed=seed,
-                        )
+    if not input_dir.is_dir() or input_dir.resolve() == out_dir.resolve():
+        parser.error("Choose separate source and sample directories.")
+    if not profile_names or len(set(profile_names)) != len(profile_names):
+        parser.error("Choose at least one degradation profile without duplicates.")
+    if min(args.sample_every, args.variants_per_profile) <= 0 or not 0 < args.peak_nits <= 10000:
+        parser.error("Sampling interval and variants must be positive, peak must be in (0, 10000].")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    previous = {path: file_state(path) for path in out_dir.glob("*.npz")}
+    count = 0
+    for source in sorted(input_dir.iterdir()):
+        if not source.is_file():
+            continue
+        try:
+            # A decoder failure late in one file must not leave a partially
+            # prepared video in the dataset or contaminate the next clip.
+            with tempfile.TemporaryDirectory(dir=out_dir, prefix=".sdr2hdr-") as directory:
+                staging = Path(directory)
+                initial = file_state(source, follow_symlinks=True)
+                written = _prepare_video(source, staging, args.sample_every, args.peak_nits,
+                                         profile_names, args.variants_per_profile)
+                if initial is None or file_state(source, follow_symlinks=True) != initial:
+                    raise ValueError("Input changed during sample preparation")
+                samples = [(sample, out_dir / sample.name) for sample in staging.glob("*.npz")]
+                for _, target in samples:
+                    if target.is_symlink() or file_state(target) != previous.get(target):
+                        raise ValueError(f"Sample path changed or is a symlink: {target}")
+                for sample, target in samples:
+                    publish_file(sample, target, previous.get(target))
+                count += written
+        except (ValueError, RuntimeError) as exc:
+            print(f"Skipped {source.name}: {exc}", file=sys.stderr)
+    if not count:
+        parser.error("No usable PQ/BT.2020 video frames were found.")
+    print(f"Wrote {count} SDR/HDR samples")
     return 0
 
 

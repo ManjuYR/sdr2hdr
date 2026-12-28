@@ -8,16 +8,21 @@ version = "0.1.0"
 description = "Offline SDR to HDR10 video conversion pipeline."
 requires-python = ">=3.11"
 dependencies = [
+  "av>=14.2",
   "numpy>=1.26",
   "opencv-python>=4.10",
 ]
 
 [project.optional-dependencies]
-ai = ["torch>=2.2"]
-rtx = ["nvidia-vfx"]
+# Keep torch.jit.load and torch.jit.script for the existing TorchScript models.
+ai = ["torch>=2.2,<2.16"]
+rtx = ["nvidia-vfx", "torch>=2.4"]
+intel = ["openvino>=2024"]
+onnx = ["onnx>=1.16"]
+bench = ["psutil>=5.9", "nvidia-ml-py>=12"]
 dev = ["pytest>=8.2"]
 train = [
-  "torch>=2.2",
+  "torch>=2.6,<2.16",
   "torchvision>=0.17",
   "tensorboard>=2.16",
   "tqdm>=4.66",
@@ -34,3 +39,6 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+sdr2hdr = ["_pack.cu"]

@@ -11,15 +11,18 @@ import numpy as np
 
 
 def compute_luma(frame_linear: np.ndarray) -> np.ndarray:
-    from sdr2hdr.constants import LUMA_R, LUMA_G, LUMA_B
+    from sdr2hdr.constants import LUMA_B, LUMA_G, LUMA_R
 
     return LUMA_R * frame_linear[..., 0] + LUMA_G * frame_linear[..., 1] + LUMA_B * frame_linear[..., 2]
 
 
 def compute_chroma(frame_linear: np.ndarray) -> np.ndarray:
-    max_rgb = np.max(frame_linear, axis=2)
-    min_rgb = np.min(frame_linear, axis=2)
-    return max_rgb - min_rgb
+    r, g, b = cv2.split(frame_linear)
+    return np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+
+
+def max_rgb(frame: np.ndarray) -> np.ndarray:
+    return np.maximum(np.maximum(frame[..., 0], frame[..., 1]), frame[..., 2])
 
 
 def estimate_skin_mask(frame_linear: np.ndarray) -> np.ndarray:
@@ -40,51 +43,55 @@ def estimate_skin_mask(frame_linear: np.ndarray) -> np.ndarray:
     return skin.astype(np.float32)
 
 
+def _subtitle_bgr(frame: np.ndarray) -> np.ndarray:
+    # Keep 16-bit input through the threshold tests, just as on the GPU.
+    return frame.astype(np.float32) * (1.0 / (65535.0 if frame.dtype == np.uint16 else 255.0))
+
+
+def _low_chroma(bgr: np.ndarray) -> np.ndarray:
+    # The sum of squared pairwise differences is 9 x population variance.
+    b, g, r = cv2.split(bgr)
+    return (r - g) ** 2 + (g - b) ** 2 + (b - r) ** 2 < (3 * 0.08) ** 2
+
+
 def estimate_subtitle_mask(frame_bgr8: np.ndarray, luma: np.ndarray) -> np.ndarray:
-    gray = cv2.cvtColor(frame_bgr8, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    height, width = gray.shape
+    height = frame_bgr8.shape[0]
     band_start = int(height * 0.68)
     band_full = int(height * 0.76)
-    lower_band = np.zeros(height, dtype=np.float32)
-    ramp_len = max(band_full - band_start, 1)
-    lower_band[band_start:band_full] = np.linspace(0.0, 1.0, ramp_len, dtype=np.float32)
-    lower_band[band_full:] = 1.0
-    lower_band = lower_band[:, None] * np.ones(width, dtype=np.float32)[None, :]
-    bright = (gray > 0.82).astype(np.float32)
-    low_chroma = (np.std(frame_bgr8.astype(np.float32) / 255.0, axis=2) < 0.08).astype(np.float32)
-    local_contrast = cv2.Laplacian(gray, cv2.CV_32F, ksize=3)
-    edge = (np.abs(local_contrast) > 0.12).astype(np.float32)
-    mask = bright * low_chroma * edge * lower_band * (luma < 0.92).astype(np.float32)
-    kernel = np.ones((3, 3), np.uint8)
-    dilated = cv2.dilate((mask > 0).astype(np.uint8), kernel, iterations=1)
-    return dilated.astype(np.float32)
+    # The Laplacian and dilation each need one row of context at the
+    # upper boundary. Suppression above the band is zero before dilation.
+    top = max(0, band_start - 1)
+    band = _subtitle_bgr(frame_bgr8[top:])
+    gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+    fade = np.ones(height - top, dtype=np.float32)
+    fade[:band_start - top] = 0
+    fade[band_start - top:band_full - top] = np.linspace(0.0, 1.0, band_full - band_start, dtype=np.float32)
+    edge = cv2.Laplacian(gray, cv2.CV_32F, ksize=1, borderType=cv2.BORDER_REPLICATE)
+    detected = (gray > 0.82) & _low_chroma(band) & (np.abs(edge) > 0.12)
+    mask = np.zeros_like(luma, dtype=np.float32)
+    mask[top:] = cv2.dilate(detected * fade[:, None], np.ones((3, 3), np.uint8))
+    return mask
 
 
 def estimate_subtitle_mask_fast(frame_bgr8: np.ndarray, luma: np.ndarray) -> np.ndarray:
     height, width = luma.shape
     band_start = int(height * 0.68)
-    gray = cv2.cvtColor(frame_bgr8, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    gray_band = gray[band_start:, :]
-    luma_band = luma[band_start:, :]
-    rgb_band = frame_bgr8[band_start:, :, :].astype(np.float32) / 255.0
+    band = _subtitle_bgr(frame_bgr8[band_start:])
     small_width = max(64, width // 2)
-    small_height = max(16, gray_band.shape[0] // 2)
-    gray_small = cv2.resize(gray_band, (small_width, small_height), interpolation=cv2.INTER_AREA)
-    luma_small = cv2.resize(luma_band, (small_width, small_height), interpolation=cv2.INTER_AREA)
-    rgb_small = cv2.resize(rgb_band, (small_width, small_height), interpolation=cv2.INTER_AREA)
-    bright = (gray_small > 0.82).astype(np.float32)
-    low_chroma = (np.std(rgb_small, axis=2) < 0.08).astype(np.float32)
-    edge = (np.abs(gray_small - cv2.GaussianBlur(gray_small, (0, 0), 0.8)) > 0.035).astype(np.float32)
-    mask_small = bright * low_chroma * edge * (luma_small < 0.92).astype(np.float32)
+    small_height = max(16, band.shape[0] // 2)
+    bgr_small = cv2.resize(band, (small_width, small_height), interpolation=cv2.INTER_LINEAR)
+    gray_small = cv2.cvtColor(bgr_small, cv2.COLOR_BGR2GRAY)
+    edge = np.abs(gray_small - cv2.blur(gray_small, (3, 3), borderType=cv2.BORDER_REPLICATE)) > 0.035
+    mask_small = (gray_small > 0.82) & _low_chroma(bgr_small) & edge
     kernel = np.ones((3, 3), np.uint8)
-    dilated = cv2.dilate((mask_small > 0).astype(np.uint8), kernel, iterations=1).astype(np.float32)
+    dilated = cv2.dilate(mask_small.astype(np.uint8), kernel).astype(np.float32)
     mask_band = cv2.resize(dilated, (width, height - band_start), interpolation=cv2.INTER_LINEAR)
     band_full = int(height * 0.76)
     ramp_rows = band_full - band_start
     fade = np.ones(height - band_start, dtype=np.float32)
     if ramp_rows > 0:
         fade[:ramp_rows] = np.linspace(0.0, 1.0, ramp_rows, dtype=np.float32)
-    mask = np.zeros_like(gray, dtype=np.float32)
+    mask = np.zeros_like(luma, dtype=np.float32)
     mask[band_start:, :] = np.clip(mask_band * fade[:, None], 0.0, 1.0)
     return mask
 
@@ -102,7 +109,7 @@ def estimate_noise_mask(
         luma = luma_or_threshold
         if blur is None:
             blur = cv2.GaussianBlur(np.clip(compute_luma(frame_or_luma), 0.0, 1.0).astype(np.float32), (0, 0), 1.2)
-    gray = np.clip(luma, 0.0, 1.0).astype(np.float32)
+    gray = np.clip(luma, 0.0, 1.0).astype(np.float32, copy=False)
     blur = blur if blur is not None else cv2.GaussianBlur(gray, (0, 0), 1.2)
     residual = np.abs(gray - blur)
     noise = residual / np.maximum(gray + 0.05, 0.05)
@@ -110,8 +117,8 @@ def estimate_noise_mask(
     return np.clip(noise * 6.0, 0.0, 1.0) * shadow
 
 
-def estimate_specular_mask(frame_linear: np.ndarray, luma: np.ndarray) -> np.ndarray:
-    chroma = compute_chroma(frame_linear)
+def estimate_specular_mask(frame_linear: np.ndarray, luma: np.ndarray, chroma: np.ndarray | None = None) -> np.ndarray:
+    chroma = compute_chroma(frame_linear) if chroma is None else chroma
     neutral = 1.0 - np.clip(chroma / np.maximum(luma, 1e-4), 0.0, 1.0)
     bright = np.clip((luma - 0.58) / 0.42, 0.0, 1.0)
     return np.clip(bright * (0.45 + 0.55 * neutral), 0.0, 1.0)
@@ -127,9 +134,9 @@ def estimate_sky_mask(frame_linear: np.ndarray) -> np.ndarray:
     return blue.astype(np.float32) * hue_strength * vertical
 
 
-def estimate_high_chroma_mask(frame_linear: np.ndarray, luma: np.ndarray) -> np.ndarray:
-    chroma = compute_chroma(frame_linear)
-    saturation = chroma / np.maximum(np.max(frame_linear, axis=2), 1e-4)
+def estimate_high_chroma_mask(frame_linear: np.ndarray, luma: np.ndarray, chroma: np.ndarray | None = None) -> np.ndarray:
+    chroma = compute_chroma(frame_linear) if chroma is None else chroma
+    saturation = chroma / np.maximum(max_rgb(frame_linear), 1e-4)
     midtone = 1.0 - np.clip(np.abs(luma - 0.45) / 0.45, 0.0, 1.0)
     vivid = np.clip((saturation - 0.18) / 0.42, 0.0, 1.0)
     return np.clip(vivid * (0.35 + 0.65 * midtone), 0.0, 1.0)
@@ -150,8 +157,10 @@ def estimate_memory_color_mask(frame_linear: np.ndarray, luma: np.ndarray) -> np
     return np.clip(np.maximum.reduce([foliage, warm, cyan_blue]) * valid_luma, 0.0, 1.0)
 
 
-def estimate_clipped_white_mask(frame_linear: np.ndarray, luma: np.ndarray, detail_base: np.ndarray | None = None) -> np.ndarray:
-    chroma = compute_chroma(frame_linear)
+def estimate_clipped_white_mask(
+    frame_linear: np.ndarray, luma: np.ndarray, detail_base: np.ndarray | None = None, chroma: np.ndarray | None = None
+) -> np.ndarray:
+    chroma = compute_chroma(frame_linear) if chroma is None else chroma
     detail_base = detail_base if detail_base is not None else cv2.GaussianBlur(np.clip(luma, 0.0, 1.0).astype(np.float32), (0, 0), 1.4)
     detail = np.abs(np.clip(luma, 0.0, 1.0) - detail_base)
     bright = np.clip((luma - 0.72) / 0.22, 0.0, 1.0)
@@ -169,17 +178,10 @@ def build_ai_gate(
     memory_color_mask: np.ndarray,
     learned_protection: np.ndarray,
 ) -> np.ndarray:
-    suppression = np.maximum.reduce(
-        [
-            skin_mask * 0.95,
-            subtitle_mask,
-            noise_mask * 0.65,
-            clipped_white_mask * 0.95,
-            high_chroma_mask * 0.75,
-            memory_color_mask * 0.85,
-            learned_protection * 0.60,
-        ]
-    )
+    suppression = np.maximum(skin_mask * 0.95, subtitle_mask)
+    for mask, scale in ((noise_mask, 0.65), (clipped_white_mask, 0.95), (high_chroma_mask, 0.75),
+                        (memory_color_mask, 0.85), (learned_protection, 0.60)):
+        np.maximum(suppression, mask * scale, out=suppression)
     return np.clip(1.0 - suppression, 0.0, 1.0)
 
 

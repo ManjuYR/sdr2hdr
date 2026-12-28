@@ -1,27 +1,26 @@
-import os
 import subprocess
 import tempfile
 import unittest
-from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
+from sdr2hdr.ai import HeuristicEnhancer
 from sdr2hdr.app import (
     CancelToken,
     ConversionCallbacks,
     ConversionRequest,
-    build_request_config,
     build_output_path,
+    build_request_config,
     default_encoder_for_platform,
     is_hardware_encoder_failure,
     is_videotoolbox_failure,
-    resolve_model_device,
     resolve_model_backend,
+    resolve_model_device,
     resolve_output_dimensions,
-    validate_request,
     run_conversion,
+    validate_request,
 )
-from sdr2hdr.ai import HeuristicEnhancer
 from sdr2hdr.io import ffprobe_video, has_expected_hdr_metadata
 
 
@@ -154,7 +153,9 @@ class AppTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_request(ConversionRequest(tone="punchy", **base))
             with self.assertRaises(ValueError):
-                validate_request(ConversionRequest(input_eotf="gamma22", **base))
+                validate_request(ConversionRequest(input_eotf="gamma99", **base))
+            with self.assertRaises(ValueError):
+                validate_request(ConversionRequest(nvenc_mode="invalid", **base))
             with self.assertRaises(ValueError):
                 validate_request(ConversionRequest(upscale_engine="waifu2x", **base))
             with self.assertRaises(ValueError):
@@ -472,7 +473,7 @@ class AppTests(unittest.TestCase):
             class FakeRtxUpscaler:
                 instances: list["FakeRtxUpscaler"] = []
 
-                def __init__(self, output_width: int, output_height: int, quality: str = "high", device: int = 0) -> None:
+                def __init__(self, output_width: int, output_height: int, quality: str = "high", device: int = 0, *, high_depth=False) -> None:
                     self.output_width = output_width
                     self.output_height = output_height
                     self.quality = quality
@@ -500,6 +501,7 @@ class AppTests(unittest.TestCase):
             )
             with (
                 mock.patch("sdr2hdr.app.TorchMapEnhancer") as enhancer_cls,
+                mock.patch("sdr2hdr.app.ensure_rtx_video_available"),
                 mock.patch("sdr2hdr.app.RtxVideoUpscaler", FakeRtxUpscaler),
             ):
                 enhancer_cls.return_value = HeuristicEnhancer()

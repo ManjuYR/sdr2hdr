@@ -3,28 +3,24 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
-import tempfile
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from sdr2hdr.io import ffprobe_video
-
-REC2020_TO_REC709 = np.array(
-    [
-        [1.6605, -0.5876, -0.0728],
-        [-0.1246, 1.1329, -0.0083],
-        [-0.0182, -0.1006, 1.1187],
-    ],
-    dtype=np.float32,
-)
+from sdr2hdr.color import REC2020_TO_REC709, linear_to_srgb, pq_to_nits
+from sdr2hdr.constants import REC2020_LUMA
+from sdr2hdr.files import paths_overlap, staged_file
+from sdr2hdr.io import VideoInfo, ffprobe_video, input_scale_filter
 
 
 def parse_times(raw: str | None) -> list[float]:
     if not raw:
         return []
-    return [float(part.strip()) for part in raw.split(",") if part.strip()]
+    times = [float(part.strip()) for part in raw.split(",") if part.strip()]
+    if not times or any(t < 0 or not np.isfinite(t) for t in times):
+        raise ValueError("Supply finite, nonnegative sample times.")
+    return times
 
 
 def default_sample_times(duration: float | None, count: int) -> list[float]:
@@ -41,20 +37,9 @@ def default_sample_times(duration: float | None, count: int) -> list[float]:
 
 
 def pq_to_relative_linear(frame: np.ndarray, peak_nits: float) -> np.ndarray:
-    m1 = 2610.0 / 16384.0
-    m2 = 2523.0 / 32.0
-    c1 = 3424.0 / 4096.0
-    c2 = 2413.0 / 128.0
-    c3 = 2392.0 / 128.0
-    frame = np.clip(frame, 0.0, 1.0)
-    power = np.power(frame, 1.0 / m2)
-    normalized = np.power(np.maximum(power - c1, 0.0) / np.maximum(c2 - c3 * power, 1e-6), 1.0 / m1)
-    return np.clip(normalized * (10000.0 / peak_nits), 0.0, 16.0)
-
-
-def linear_to_srgb(frame: np.ndarray) -> np.ndarray:
-    frame = np.clip(frame, 0.0, 1.0)
-    return np.where(frame <= 0.0031308, frame * 12.92, 1.055 * np.power(frame, 1.0 / 2.4) - 0.055)
+    if not 0 < peak_nits <= 10000:
+        raise ValueError("Invalid peak luminance.")
+    return pq_to_nits(frame) / peak_nits
 
 
 def tone_map_hdr_preview(frame_2020_pq: np.ndarray, peak_nits: float = 1000.0) -> np.ndarray:
@@ -63,106 +48,89 @@ def tone_map_hdr_preview(frame_2020_pq: np.ndarray, peak_nits: float = 1000.0) -
 
 
 def tone_map_linear_preview(frame_2020_linear: np.ndarray) -> np.ndarray:
-    frame_709_linear = np.clip(np.tensordot(frame_2020_linear, REC2020_TO_REC709.T, axes=1), 0.0, None)
-    luma = np.clip(
-        0.2126 * frame_709_linear[..., 0]
-        + 0.7152 * frame_709_linear[..., 1]
-        + 0.0722 * frame_709_linear[..., 2],
-        0.0,
-        None,
-    )
-    white = max(float(np.percentile(luma, 99.7)), 0.5)
-    exposed = frame_709_linear / white
-    mapped = exposed / (1.0 + exposed)
-    srgb = linear_to_srgb(np.clip(mapped, 0.0, 1.0))
-    return np.clip(np.round(srgb * 255.0), 0, 255).astype(np.uint8)
+    # A fixed exposure across the sequence makes pumping visible. A single
+    # multiplier per pixel maintains channel ratios after gamut clipping.
+    linear = np.maximum(cv2.transform(frame_2020_linear, REC2020_TO_REC709), 0.0)
+    mapped = linear / (0.1 + linear.max(axis=-1, keepdims=True))
+    return np.rint(linear_to_srgb(mapped) * 255).astype(np.uint8)
+
+
+def _write_image(path: str | Path, image: np.ndarray) -> None:
+    dest = Path(path)
+    ok, data = cv2.imencode(dest.suffix, image)
+    if not ok:
+        raise RuntimeError(f"Failed to encode {dest}")
+    with staged_file(dest) as temp:
+        data.tofile(temp)
+
+
+def _read_image(path: str | Path) -> np.ndarray:
+    image = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError(f"Failed to decode {path}")
+    return image
+
+
+def _check_pq(info: VideoInfo) -> None:
+    if info.color_transfer != "smpte2084" or info.color_primaries != "bt2020":
+        raise ValueError("HDR review expects a PQ/BT.2020 source.")
 
 
 def extract_frame(input_path: str, time_sec: float, output_path: str) -> None:
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-ss",
-        f"{time_sec:.3f}",
-        "-i",
-        input_path,
-        "-frames:v",
-        "1",
-    ]
-    cmd += [output_path]
-    subprocess.run(cmd, check=True)
+    info = ffprobe_video(input_path)
+    frame = extract_raw_frame(input_path, time_sec, info.width, info.height, "rgb24", info=info)
+    _write_image(output_path, frame[..., ::-1])
 
 
-def extract_raw_frame(input_path: str, time_sec: float, width: int, height: int, pix_fmt: str) -> np.ndarray:
-    bytes_per_channel = 2 if pix_fmt == "rgb48le" else 1
+def extract_raw_frame(
+    input_path: str, time_sec: float, width: int, height: int, pix_fmt: str, *, info: VideoInfo | None = None,
+) -> np.ndarray:
+    if pix_fmt not in {"rgb24", "rgb48le"} or not np.isfinite(time_sec) or time_sec < 0:
+        raise ValueError("Invalid review sample format or time.")
+    info = info or ffprobe_video(input_path)
+    if info.duration is not None and time_sec < info.duration:
+        # A one-frame input has no picture starting at its midpoint.
+        time_sec = min(time_sec, max(0.0, info.duration - 1 / info.fps - 0.001))
     cmd = [
-        "ffmpeg",
-        "-v",
-        "error",
-        "-ss",
-        f"{time_sec:.3f}",
-        "-i",
-        input_path,
-        "-frames:v",
-        "1",
-        "-pix_fmt",
-        pix_fmt,
-        "-f",
-        "rawvideo",
-        "-",
+        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-ss", f"{time_sec:.9f}",
+        "-i", str(Path(input_path).absolute()), "-map", "0:V:0", "-frames:v", "1",
+        "-vf", input_scale_filter(info), "-pix_fmt", pix_fmt, "-f", "rawvideo", "-",
     ]
-    result = subprocess.run(cmd, check=True, capture_output=True)
-    expected = width * height * 3 * bytes_per_channel
+    result = subprocess.run(cmd, check=True, capture_output=True, timeout=90)
+    dtype = np.dtype("<u2" if pix_fmt == "rgb48le" else "u1")
+    expected = width * height * 3 * dtype.itemsize
     if len(result.stdout) != expected:
-        raise RuntimeError(f"unexpected raw frame size: got {len(result.stdout)}, expected {expected}")
-    dtype = np.uint16 if bytes_per_channel == 2 else np.uint8
+        raise RuntimeError(f"Unexpected raw frame at {time_sec:g}s: got {len(result.stdout)}, expected {expected} bytes")
     return np.frombuffer(result.stdout, dtype=dtype).reshape(height, width, 3)
 
 
 def save_hdr_tiff(input_path: str, time_sec: float, output_path: str, width: int, height: int) -> None:
-    frame_rgb16 = extract_raw_frame(input_path, time_sec, width, height, "rgb48le")
-    if not cv2.imwrite(output_path, frame_rgb16[..., ::-1]):
-        raise RuntimeError(f"failed to write HDR TIFF: {output_path}")
+    frame = extract_raw_frame(input_path, time_sec, width, height, "rgb48le")
+    _write_image(output_path, frame[..., ::-1])
 
 
 def save_hdr_preview_png(input_path: str, time_sec: float, output_path: str, width: int, height: int) -> None:
-    frame_rgb16 = extract_raw_frame(input_path, time_sec, width, height, "rgb48le")
-    preview_rgb8 = tone_map_hdr_preview(frame_rgb16.astype(np.float32) / 65535.0)
-    if not cv2.imwrite(output_path, preview_rgb8[..., ::-1]):
-        raise RuntimeError(f"failed to write HDR preview PNG: {output_path}")
+    frame = extract_raw_frame(input_path, time_sec, width, height, "rgb48le")
+    preview = tone_map_hdr_preview(frame.astype(np.float32) / 65535.0)
+    _write_image(output_path, preview[..., ::-1])
 
 
 def save_hdr_exr(input_path: str, time_sec: float, output_path: str, width: int, height: int) -> None:
-    frame_rgb16 = extract_raw_frame(input_path, time_sec, width, height, "rgb48le").astype(np.float32) / 65535.0
-    frame_2020_linear = pq_to_relative_linear(frame_rgb16, peak_nits=1000.0)
+    frame = extract_raw_frame(input_path, time_sec, width, height, "rgb48le")
+    _write_exr(Path(output_path), pq_to_relative_linear(frame.astype(np.float32) / 65535.0, 1000.0))
+
+
+def _write_exr(path: Path, linear_rgb: np.ndarray) -> None:
+    """Linear BT.2020 half-float EXR, 1.0 = 1000 cd/m²."""
+    height, width = linear_rgb.shape[:2]
+    planes = np.ascontiguousarray(linear_rgb.transpose(2, 0, 1)[[1, 2, 0]], dtype="<f4")
     cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "gbrpf32le",
-        "-s",
-        f"{width}x{height}",
-        "-i",
-        "-",
-        "-frames:v",
-        "1",
-        "-c:v",
-        "exr",
-        "-compression",
-        "zip1",
-        "-format",
-        "half",
-        output_path,
+        "ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gbrpf32le",
+        "-s", f"{width}x{height}", "-i", "-", "-frames:v", "1", "-c:v", "exr",
+        "-compression", "zip1", "-format", "half", "-f", "image2pipe", "-",
     ]
-    process = subprocess.run(cmd, input=frame_2020_linear.astype(np.float32).tobytes(), check=True)
-    if process.returncode != 0:
-        raise RuntimeError(f"failed to write HDR EXR: {output_path}")
+    with staged_file(path) as temp, temp.open("wb") as handle:
+        subprocess.run(cmd, input=memoryview(planes).cast("B"), stdout=handle, check=True, timeout=90)
 
 
 def add_label_band(image: np.ndarray, label: str, band_color: tuple[int, int, int]) -> np.ndarray:
@@ -183,10 +151,10 @@ def add_label_band(image: np.ndarray, label: str, band_color: tuple[int, int, in
 
 
 def save_side_by_side(left_path: str, right_path: str, output_path: str, title: str) -> None:
-    left = cv2.imread(left_path, cv2.IMREAD_COLOR)
-    right = cv2.imread(right_path, cv2.IMREAD_COLOR)
-    if left is None or right is None:
-        raise RuntimeError("failed to load extracted preview frames")
+    _write_comparison(_read_image(left_path), _read_image(right_path), output_path, title)
+
+
+def _write_comparison(left: np.ndarray, right: np.ndarray, output_path: str | Path, title: str) -> None:
     if left.shape[:2] != right.shape[:2]:
         right = cv2.resize(right, (left.shape[1], left.shape[0]), interpolation=cv2.INTER_AREA)
     left_labeled = add_label_band(left, "SDR", (48, 74, 96))
@@ -205,16 +173,19 @@ def save_side_by_side(left_path: str, right_path: str, output_path: str, title: 
         2,
         cv2.LINE_AA,
     )
-    cv2.imwrite(output_path, np.vstack([header, combined]))
+    _write_image(output_path, np.vstack([header, combined]))
 
 
 def save_contact_sheet(image_paths: list[Path], output_path: Path, columns: int = 2) -> None:
     if not image_paths:
         return
-    images = [cv2.imread(str(path), cv2.IMREAD_COLOR) for path in image_paths]
-    if any(image is None for image in images):
-        raise RuntimeError("failed to load one or more comparison images")
-    assert all(image is not None for image in images)
+    images = []
+    for path in image_paths:
+        image = _read_image(path)
+        scale = min(1.0, 1280 / image.shape[1])
+        if scale < 1:
+            image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        images.append(image)
     cell_h = max(image.shape[0] for image in images if image is not None)
     cell_w = max(image.shape[1] for image in images if image is not None)
     rows = (len(images) + columns - 1) // columns
@@ -228,7 +199,7 @@ def save_contact_sheet(image_paths: list[Path], output_path: Path, columns: int 
         if image.shape[:2] != (cell_h, cell_w):
             image = cv2.resize(image, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
         canvas[y : y + cell_h, x : x + cell_w] = image
-    cv2.imwrite(str(output_path), canvas)
+    _write_image(output_path, canvas)
 
 
 def _image_luma(image: np.ndarray) -> np.ndarray:
@@ -237,6 +208,8 @@ def _image_luma(image: np.ndarray) -> np.ndarray:
 
 
 def compute_frame_metrics(sdr_image: np.ndarray, hdr_preview_image: np.ndarray) -> dict[str, float]:
+    if sdr_image.shape[:2] != hdr_preview_image.shape[:2]:
+        hdr_preview_image = cv2.resize(hdr_preview_image, sdr_image.shape[1::-1], interpolation=cv2.INTER_AREA)
     sdr_luma = _image_luma(sdr_image)
     hdr_luma = _image_luma(hdr_preview_image)
     sdr_shadow = sdr_luma < 0.18
@@ -261,7 +234,10 @@ def compute_frame_metrics(sdr_image: np.ndarray, hdr_preview_image: np.ndarray) 
 
 
 def save_metrics_report(metrics: list[dict[str, float]], output_path: Path) -> None:
-    summary: dict[str, float | list[dict[str, float]]] = {"frames": metrics}
+    summary: dict[str, object] = {
+        "frames": metrics,
+        "units": "Fields ending in _nits use decoded linear BT.2020. Other image metrics use SDR previews.",
+    }
     if metrics:
         keys = [key for key in metrics[0] if key != "time_sec"]
         for key in keys:
@@ -273,7 +249,8 @@ def save_metrics_report(metrics: list[dict[str, float]], output_path: Path) -> N
                 for index in range(1, len(metrics))
             ]
             summary["temporal_luma_delta_mean"] = float(np.mean(hdr_deltas))
-    output_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    with staged_file(output_path) as path:
+        path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
 
 
 def build_frames_parser() -> argparse.ArgumentParser:
@@ -300,25 +277,44 @@ def build_compare_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _check_destinations(parser: argparse.ArgumentParser, inputs: list[Path], outputs: list[Path]) -> None:
+    """Check the whole extraction plan before writing even the first image."""
+    seen: set[Path] = set()
+    for output in outputs:
+        if any(paths_overlap(source, output) for source in inputs):
+            parser.error(f"Review output would replace the input: {output}")
+        resolved = output.resolve()
+        if resolved in seen:
+            parser.error(f"Multiple review outputs target the same path: {output}")
+        if output.is_symlink() or (output.exists() and not output.is_file()):
+            parser.error(f"Review output must be a regular file: {output}")
+        seen.add(resolved)
+
+
 def frames_main(argv: list[str] | None = None) -> int:
     parser = build_frames_parser()
     args = parser.parse_args(argv)
     info = ffprobe_video(args.input)
+    if sum((args.hdr_exr, args.hdr_tiff, args.hdr_preview)) > 1:
+        parser.error("Select only one HDR output format.")
+    if args.hdr_exr or args.hdr_tiff or args.hdr_preview:
+        _check_pq(info)
+    if Path(args.prefix).name != args.prefix or not args.prefix or args.count < 1:
+        parser.error("Use a filename prefix without directories and a positive count.")
     times = parse_times(args.times) or default_sample_times(info.duration, args.count)
     output_dir = Path(args.output_dir)
+    ext = "exr" if args.hdr_exr else "tiff" if args.hdr_tiff else "png"
+    outputs = [output_dir / f"{args.prefix}_{i:02d}_{t:06.3f}s.{ext}" for i, t in enumerate(times)]
+    _check_destinations(parser, [Path(args.input)], outputs)
     output_dir.mkdir(parents=True, exist_ok=True)
-    for index, time_sec in enumerate(times):
+    for time_sec, output_path in zip(times, outputs):
         if args.hdr_exr:
-            output_path = output_dir / f"{args.prefix}_{index:02d}_{time_sec:06.3f}s.exr"
             save_hdr_exr(args.input, time_sec, str(output_path), info.width, info.height)
         elif args.hdr_tiff:
-            output_path = output_dir / f"{args.prefix}_{index:02d}_{time_sec:06.3f}s.tiff"
             save_hdr_tiff(args.input, time_sec, str(output_path), info.width, info.height)
-        else:
-            output_path = output_dir / f"{args.prefix}_{index:02d}_{time_sec:06.3f}s.png"
-        if args.hdr_preview and not args.hdr_tiff and not args.hdr_exr:
+        elif args.hdr_preview:
             save_hdr_preview_png(args.input, time_sec, str(output_path), info.width, info.height)
-        elif not args.hdr_tiff and not args.hdr_exr:
+        else:
             extract_frame(args.input, time_sec, str(output_path))
         print(output_path)
     return 0
@@ -329,6 +325,9 @@ def compare_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     sdr_info = ffprobe_video(args.sdr_input)
     hdr_info = ffprobe_video(args.hdr_input)
+    _check_pq(hdr_info)
+    if args.count < 1:
+        parser.error("Sample count must be positive.")
     if args.times:
         times = parse_times(args.times)
     else:
@@ -336,31 +335,37 @@ def compare_main(argv: list[str] | None = None) -> int:
         compare_duration = min(duration_candidates) if duration_candidates else None
         times = default_sample_times(compare_duration, args.count)
     output_dir = Path(args.output_dir)
+    comparison_paths = [output_dir / f"compare_{i:02d}_{t:06.3f}s.png" for i, t in enumerate(times)]
+    exr_paths = [output_dir / f"hdr_{i:02d}_{t:06.3f}s.exr" for i, t in enumerate(times)]
+    sheet_path = output_dir / "contact_sheet.png"
+    outputs = [*comparison_paths, *exr_paths, sheet_path]
+    if args.metrics_json:
+        outputs.append(Path(args.metrics_json))
+    _check_destinations(parser, [Path(args.sdr_input), Path(args.hdr_input)], outputs)
     output_dir.mkdir(parents=True, exist_ok=True)
-    comparison_paths: list[Path] = []
     metrics_rows: list[dict[str, float]] = []
-    with tempfile.TemporaryDirectory(prefix="sdr2hdr-review-") as temp_dir:
-        temp_path = Path(temp_dir)
-        for index, time_sec in enumerate(times):
-            sdr_path = temp_path / f"sdr_{index:02d}.png"
-            hdr_preview_path = temp_path / f"hdr_{index:02d}.png"
-            comparison_path = output_dir / f"compare_{index:02d}_{time_sec:06.3f}s.png"
-            hdr_exr_path = output_dir / f"hdr_{index:02d}_{time_sec:06.3f}s.exr"
-            extract_frame(args.sdr_input, time_sec, str(sdr_path))
-            save_hdr_preview_png(args.hdr_input, time_sec, str(hdr_preview_path), hdr_info.width, hdr_info.height)
-            save_hdr_exr(args.hdr_input, time_sec, str(hdr_exr_path), hdr_info.width, hdr_info.height)
-            save_side_by_side(str(sdr_path), str(hdr_preview_path), str(comparison_path), f"t={time_sec:.3f}s")
-            sdr_image = cv2.imread(str(sdr_path), cv2.IMREAD_COLOR)
-            hdr_image = cv2.imread(str(hdr_preview_path), cv2.IMREAD_COLOR)
-            if sdr_image is not None and hdr_image is not None:
-                row = compute_frame_metrics(sdr_image, hdr_image)
-                row["time_sec"] = time_sec
-                metrics_rows.append(row)
-            comparison_paths.append(comparison_path)
-            print(comparison_path)
-            print(hdr_exr_path)
-    save_contact_sheet(comparison_paths, output_dir / "contact_sheet.png")
-    print(output_dir / "contact_sheet.png")
+    for time_sec, comparison_path, hdr_exr_path in zip(times, comparison_paths, exr_paths):
+        sdr = extract_raw_frame(args.sdr_input, time_sec, sdr_info.width, sdr_info.height,
+                                "rgb24", info=sdr_info)[..., ::-1]
+        hdr = extract_raw_frame(args.hdr_input, time_sec, hdr_info.width, hdr_info.height,
+                                "rgb48le", info=hdr_info)
+        nits = pq_to_nits(hdr.astype(np.float32) / 65535)
+        linear = nits / 1000.0
+        preview = tone_map_linear_preview(linear)[..., ::-1]
+        _write_exr(hdr_exr_path, linear)
+        _write_comparison(sdr, preview, comparison_path, f"t={time_sec:.3f}s")
+        if args.metrics_json:
+            row = compute_frame_metrics(sdr, preview)
+            luma = nits @ np.asarray(REC2020_LUMA, np.float32)
+            row.update(time_sec=time_sec, hdr_max_rgb_nits=float(nits.max()),
+                       hdr_average_max_rgb_nits=float(nits.max(axis=-1).mean()),
+                       hdr_mean_luminance_nits=float(luma.mean()),
+                       hdr_p99_luminance_nits=float(np.percentile(luma, 99)))
+            metrics_rows.append(row)
+        print(comparison_path)
+        print(hdr_exr_path)
+    save_contact_sheet(comparison_paths, sheet_path)
+    print(sheet_path)
     if args.metrics_json:
         save_metrics_report(metrics_rows, Path(args.metrics_json))
         print(Path(args.metrics_json))

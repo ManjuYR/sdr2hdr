@@ -1,25 +1,30 @@
 from __future__ import annotations
 
 import argparse
+import signal
+import sys
+import threading
+import time
 from pathlib import Path
 
 from .app import (
     HDR_STYLE_DEFAULTS,
+    INPUT_EOTF_OPTIONS,
     INTEL_SR_DEVICE_OPTIONS,
     INTEL_SR_MODEL_OPTIONS,
-    INPUT_EOTF_OPTIONS,
     PRESETS,
     RTX_VIDEO_QUALITY_OPTIONS,
     SCALER_OPTIONS,
     TONE_DIFFUSE_WHITE,
     UPSCALE_ENGINE_OPTIONS,
     X265_PROFILE_DEFAULTS,
+    CancelToken,
     ConversionCallbacks,
     ConversionRequest,
     build_output_path,
     run_conversion,
-    validate_request,
 )
+from .io import ENCODERS, NVENC_MODES
 
 
 def parse_resolution(value: str) -> tuple[int, int]:
@@ -39,9 +44,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("input_path", help="Input SDR video path")
     parser.add_argument("output_path", nargs="?", help="Output HDR video path")
     parser.add_argument("--preset", choices=sorted(PRESETS), default="portrait")
-    parser.add_argument("--encoder", default="libx265")
+    parser.add_argument("--encoder", choices=ENCODERS, default="libx265")
+    parser.add_argument(
+        "--nvenc-mode", choices=NVENC_MODES, default="balanced",
+        help="NVENC balanced uses CQ 18. Final uses CQ 14, High tier and a 90 Mbps ceiling for larger files.",
+    )
     parser.add_argument("--x265-mode", choices=sorted(X265_PROFILE_DEFAULTS), default="balanced")
-    parser.add_argument("--backend", choices=["auto", "numpy", "cuda", "xpu", "mps"], default="auto")
+    parser.add_argument("--backend", choices=["auto", "numpy", "torch-cpu", "cuda", "xpu", "mps"], default="auto")
     parser.add_argument("--hdr-style", choices=sorted(HDR_STYLE_DEFAULTS), default="natural")
     parser.add_argument(
         "--tone",
@@ -53,11 +62,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--input-eotf",
         choices=sorted(INPUT_EOTF_OPTIONS),
         default="srgb",
-        help="Transfer function used to decode the SDR input (bt1886 for broadcast/BT.709 video)",
+        help="SDR decoding (default srgb). Select bt1886 for TV, or auto to use tags and pixel format.",
     )
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--model-path", required=True, help="Path to a TorchScript .pt enhancement model")
-    parser.add_argument("--ai-strength", type=float, default=0.25)
+    parser.add_argument("--model-path", required=True, help="Path to a trusted TorchScript .pt enhancement model")
+    parser.add_argument("--ai-strength", type=float, help="Residual weight, 0..1 (default from preset, portrait 0.25)")
+    parser.add_argument("--inference-precision", choices=("fp32", "fp16"), default="fp32",
+                        help="Use fp16 only for CUDA model inference. HDR processing stays in float32.")
+    parser.add_argument("--peak-nits", type=float, help="Target peak luminance in cd/m^2 (default from preset)")
+    parser.add_argument("--no-cuda-graphs", action="store_true",
+                        help="Disable CUDA graph replay on eligible single-GPU jobs")
+    parser.add_argument("--no-cuda-fusion", action="store_true",
+                        help="Use standard PyTorch operations for PQ encoding and chroma packing")
+    parser.add_argument("--measure-decoded", action="store_true",
+                        help="Measure MaxCLL and MaxFALL by decoding the complete HEVC output (extra pass).")
+    parser.add_argument("--max-frames", type=int, help="Limit the output frame count and trim audio for previews")
     parser.add_argument(
         "--upscale-engine",
         choices=UPSCALE_ENGINE_OPTIONS,
@@ -68,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-scale",
         type=float,
         default=1.0,
-        help="Scale the HDR output resolution after SDR-to-HDR processing, for example 2.0 for 1080p to 4K.",
+        help="Scale the output, e.g. 2.0 for 1080p to 4K. FFmpeg scales after HDR conversion, RTX and OpenVINO before.",
     )
     parser.add_argument(
         "--target-resolution",
@@ -129,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         output_path=output_path,
         preset=args.preset,
         encoder=args.encoder,
+        nvenc_mode=args.nvenc_mode,
         x265_mode=args.x265_mode,
         backend=args.backend,
         hdr_style=args.hdr_style,
@@ -145,27 +165,59 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         model_path=model_path,
         ai_strength=args.ai_strength,
+        inference_precision=args.inference_precision,
+        peak_nits=args.peak_nits,
+        max_frames=args.max_frames,
+        measure_decoded=args.measure_decoded,
+        cuda_graphs=not args.no_cuda_graphs,
+        cuda_fusion=not args.no_cuda_fusion,
         fallback_to_x265_on_hardware_error=not args.no_fallback_to_x265_on_hardware_error,
         keep_partial_output_on_cancel=not args.discard_partial_output_on_cancel,
     )
-    validate_request(request)
+    token = CancelToken()
+    last_update = 0.0
 
-    callbacks = ConversionCallbacks(
-        on_status=lambda message: print(message, flush=True),
-        on_progress=lambda processed, total, fps: print(
-            f"{processed}/{total or '?'} frames ({fps:.1f} fps)" if fps else f"{processed}/{total or '?'} frames",
-            flush=True,
-        ),
-        on_complete=lambda result: print(
-            f"cancelled after {result.processed_frames} frames"
-            if result.cancelled
-            else f"completed: {result.output_path}",
-            flush=True,
-        ),
-        on_error=lambda message: print(message, flush=True),
-    )
-    run_conversion(request, callbacks=callbacks)
+    def progress(n: int, total: int | None, fps: float | None) -> None:
+        nonlocal last_update
+        now = time.monotonic()
+        if n in (1, total) or now - last_update >= 0.5:
+            rate = f" ({fps:.1f} fps)" if fps else ""
+            _print(f"{n}/{total or '?'} frames{rate}")
+            last_update = now
+
+    def interrupt(signum, frame):
+        if token.cancel_requested:
+            signal.default_int_handler(signum, frame)
+        token.cancel()
+
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        result = run_conversion(request, ConversionCallbacks(on_status=_print, on_progress=progress), token)
+    except KeyboardInterrupt:
+        return 130
+    except (ValueError, RuntimeError, OSError) as exc:
+        _print(f"Conversion failed: {exc}", error=True)
+        return 1
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
+    if result.cancelled:
+        suffix = f". Partial output saved to {result.output_path}" if result.partial_saved else ""
+        _print(f"Cancelled after {result.processed_frames} frames{suffix}")
+        return 130
+    _print(f"Wrote {result.processed_frames} frames to {result.output_path}")
     return 0
+
+
+def _print(message: str, *, error: bool = False) -> None:
+    stream = sys.stderr if error else sys.stdout
+    try:
+        print(message, file=stream, flush=True)
+    except UnicodeEncodeError:
+        # Windows pipes may use a legacy encoding even when paths are Unicode.
+        print(message.encode(stream.encoding, "backslashreplace").decode(stream.encoding), file=stream, flush=True)
 
 
 if __name__ == "__main__":

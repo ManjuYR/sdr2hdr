@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-# ITU-R BT.709 luma coefficients (used for Rec.2020 luminance calculation)
-LUMA_R = 0.2627
-LUMA_G = 0.6780
-LUMA_B = 0.0593
+# Before gamut conversion the signal and the enhancement model use linear
+# BT.709 RGB. Compute Y with the coefficients for those primaries.
+LUMA_R = 0.2126
+LUMA_G = 0.7152
+LUMA_B = 0.0722
+
+# Use only after conversion to BT.2020.
+REC2020_LUMA = (0.2627, 0.6780, 0.0593)
 
 # ITU-R BT.601 grayscale coefficients (used by cv2.cvtColor BGR2GRAY)
 GRAY_R = 0.2990

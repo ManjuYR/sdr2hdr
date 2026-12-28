@@ -26,34 +26,38 @@ class IoTests(unittest.TestCase):
         open_decoder("input.m2ts", info)
         cmd = popen_mock.call_args.args[0]
         self.assertIn("-vf", cmd)
-        self.assertIn("bwdif=mode=send_frame:parity=auto:deint=all", cmd)
+        self.assertIn("bwdif=mode=send_frame:parity=auto:deint=all", cmd[cmd.index("-vf") + 1])
+        self.assertEqual(cmd[cmd.index("-map") + 1], "0:V:0")
 
     @mock.patch("sdr2hdr.io.subprocess.Popen")
     def test_open_decoder_skips_bwdif_for_progressive_input(self, popen_mock: mock.Mock) -> None:
         info = VideoInfo(1920, 1080, 23.976, None, "yuv420p", 10.0, "progressive")
         open_decoder("input.mp4", info)
         cmd = popen_mock.call_args.args[0]
-        self.assertNotIn("-vf", cmd)
+        filters = cmd[cmd.index("-vf") + 1]
+        self.assertNotIn("bwdif", filters)
+        self.assertIn("fps=fps=", filters)
+        self.assertIn("in_color_matrix=bt709", filters)
 
-    @mock.patch("sdr2hdr.io.ffprobe_first_audio_codec", return_value="pcm_bluray")
+    @mock.patch("sdr2hdr.io.ffprobe_audio_codecs", return_value=("pcm_bluray",))
     def test_build_audio_output_args_transcodes_pcm_bluray_for_mp4(self, _: mock.Mock) -> None:
         self.assertEqual(build_audio_output_args("output.mp4", "input.m2ts"), ["-c:a", "aac", "-b:a", "192k"])
 
-    @mock.patch("sdr2hdr.io.ffprobe_first_audio_codec", return_value="aac")
+    @mock.patch("sdr2hdr.io.ffprobe_audio_codecs", return_value=("aac",))
     def test_build_audio_output_args_copies_supported_mp4_audio(self, _: mock.Mock) -> None:
         self.assertEqual(build_audio_output_args("output.mp4", "input.mp4"), ["-c:a", "copy"])
 
-    @mock.patch("sdr2hdr.io.ffprobe_first_audio_codec", return_value=None)
+    @mock.patch("sdr2hdr.io.ffprobe_audio_codecs", return_value=())
     def test_build_audio_output_args_handles_missing_audio(self, _: mock.Mock) -> None:
         self.assertEqual(build_audio_output_args("output.mp4", "input.mp4"), [])
 
     def test_build_hdr_scale_filter_resizes_with_color_matrix(self) -> None:
         self.assertEqual(
             build_hdr_scale_filter(1920, 1080, 3840, 2160, scaler="lanczos"),
-            "scale=3840:2160:flags=lanczos:in_color_matrix=bt2020:out_color_matrix=bt2020",
+            "scale=3840:2160:flags=lanczos+accurate_rnd+full_chroma_inp:in_range=pc:out_range=tv:out_color_matrix=bt2020",
         )
 
-    @mock.patch("sdr2hdr.io.ffprobe_first_audio_codec", return_value=None)
+    @mock.patch("sdr2hdr.io.has_zscale", return_value=False)
     @mock.patch("sdr2hdr.io.subprocess.Popen")
     def test_open_encoder_adds_resize_filter_for_nvenc(
         self,
@@ -75,11 +79,11 @@ class IoTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-s") + 1], "1920x1080")
         self.assertIn("-vf", cmd)
         self.assertEqual(
-            cmd[cmd.index("-vf") + 1],
-            "scale=3840:2160:flags=lanczos:in_color_matrix=bt2020:out_color_matrix=bt2020",
+            cmd[cmd.index("-vf") + 1].split(",")[0],
+            "scale=3840:2160:flags=lanczos+accurate_rnd+full_chroma_inp:in_range=pc:out_range=tv:out_color_matrix=bt2020",
         )
 
-    @mock.patch("sdr2hdr.io.ffprobe_first_audio_codec", return_value=None)
+    @mock.patch("sdr2hdr.io.has_zscale", return_value=False)
     @mock.patch("sdr2hdr.io.subprocess.Popen")
     def test_open_encoder_builds_main10_qsv_command(
         self,
@@ -98,9 +102,9 @@ class IoTests(unittest.TestCase):
         self.assertNotIn("-tune", cmd)
         self.assertNotIn("-rc", cmd)
 
-    @mock.patch("sdr2hdr.io.ffprobe_first_audio_codec", return_value=None)
+    @mock.patch("sdr2hdr.io.has_zscale", return_value=False)
     @mock.patch("sdr2hdr.io.subprocess.Popen")
-    def test_open_encoder_keeps_libx265_unfiltered_without_resize(
+    def test_open_encoder_explicitly_converts_bt2020_for_libx265_without_resize(
         self,
         popen_mock: mock.Mock,
         _: mock.Mock,
@@ -108,7 +112,14 @@ class IoTests(unittest.TestCase):
         info = VideoInfo(1920, 1080, 23.976, None, "yuv420p", 10.0, "progressive")
         open_encoder("output.mp4", "input.mp4", info, peak_nits=1000.0, encoder="libx265")
         cmd = popen_mock.call_args.args[0]
-        self.assertNotIn("-vf", cmd)
+        filters = cmd[cmd.index("-vf") + 1]
+        self.assertIn("in_range=pc:out_range=tv:out_color_matrix=bt2020", filters)
+        self.assertEqual(cmd[cmd.index("-color_range") + 1], "tv")
+        self.assertNotIn("max-cll=", " ".join(cmd))
+
+    def test_mixed_audio_tracks_are_handled_individually(self) -> None:
+        self.assertEqual(build_audio_output_args("mixed.mp4", "source.mkv", ("aac", "opus", "alac")),
+                         ["-c:a", "copy", "-c:a:1", "aac", "-b:a:1", "192k"])
 
 
 if __name__ == "__main__":

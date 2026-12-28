@@ -1,6 +1,6 @@
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from types import SimpleNamespace
 
 from sdr2hdr.gui import (
@@ -49,7 +49,9 @@ class GuiTests(unittest.TestCase):
         self.assertIn("auto", options)
         self.assertIn("xpu", options)
         self.assertIn("numpy", options)
-        self.assertNotIn("cuda", options)
+        self.assertIn("cuda", options)
+        self.assertIn("hevc_nvenc", build_encoder_options("Linux"))
+        self.assertIn("hevc_qsv", build_encoder_options("Linux"))
 
     def test_format_ai_strength(self) -> None:
         self.assertEqual(format_ai_strength(0.25), "0.25")
@@ -79,6 +81,10 @@ class GuiTests(unittest.TestCase):
         app.input_eotf_var = SimpleNamespace(get=lambda: "bt1886")
         app.model_path_var = SimpleNamespace(get=lambda: "models\\model.pt")
         app.ai_strength_var = SimpleNamespace(get=lambda: 0.25)
+        app.intel_sr_model_var = SimpleNamespace(get=lambda: "sr-1033")
+        app.intel_sr_device_var = SimpleNamespace(get=lambda: "CPU")
+        app.precision_var = SimpleNamespace(get=lambda: "fp32")
+        app.measure_decoded_var = SimpleNamespace(get=lambda: False)
         app._selected_encoder = lambda: "libx265"
         app._selected_x265_mode = lambda: "balanced"
         app._selected_backend = lambda: "auto"
@@ -109,6 +115,10 @@ class GuiTests(unittest.TestCase):
         app.input_eotf_var = SimpleNamespace(get=lambda: "bt1886")
         app.model_path_var = SimpleNamespace(get=lambda: "models\\model.pt")
         app.ai_strength_var = SimpleNamespace(get=lambda: 0.25)
+        app.intel_sr_model_var = SimpleNamespace(get=lambda: "sr-1033")
+        app.intel_sr_device_var = SimpleNamespace(get=lambda: "CPU")
+        app.precision_var = SimpleNamespace(get=lambda: "fp32")
+        app.measure_decoded_var = SimpleNamespace(get=lambda: False)
         app._selected_encoder = lambda: "libx265"
         app._selected_x265_mode = lambda: "balanced"
         app._selected_backend = lambda: "auto"

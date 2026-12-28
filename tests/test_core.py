@@ -15,6 +15,7 @@ from sdr2hdr.core import (
     SDRToHDRProcessor,
     TemporalState,
     apply_near_white_rolloff,
+    bt1886_to_linear,
     build_ai_gate,
     compute_adaptive_highlight_boost,
     estimate_clipped_white_mask,
@@ -24,19 +25,29 @@ from sdr2hdr.core import (
     estimate_skin_mask,
     estimate_specular_mask,
     estimate_subtitle_mask,
-    bt1886_to_linear,
-    limit_shadow_lift,
     limit_ai_highlight_expansion,
+    limit_shadow_lift,
     linear_to_pq,
     srgb_to_linear,
 )
-from sdr2hdr.review import default_sample_times, parse_times, pq_to_relative_linear, tone_map_hdr_preview
+from sdr2hdr.review import (
+    default_sample_times,
+    parse_times,
+    pq_to_relative_linear,
+    tone_map_hdr_preview,
+)
 
 
 class CoreTests(unittest.TestCase):
-    @unittest.skipIf(torch is None, "torch not installed")
-    def test_torch_compile_detection_remains_enabled(self) -> None:
-        self.assertIs(core_module._torch_compile_available(), hasattr(torch, "compile"))
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA required")
+    def test_retained_frames_do_not_alias_pinned_output_storage(self) -> None:
+        processor = SDRToHDRProcessor(ProcessorConfig(backend="cuda", fast_mode=True))
+        frame = np.zeros((64, 96, 3), dtype=np.uint8)
+        first = processor.process_frame(frame)
+        expected = first.copy()
+        for i in range(1, 10):
+            processor.process_frame(frame + i * 20)
+        np.testing.assert_array_equal(first, expected)
 
     def test_xpu_detection_handles_missing_namespace(self) -> None:
         with mock.patch.object(core_module, "torch", SimpleNamespace()):

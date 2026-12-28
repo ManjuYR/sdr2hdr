@@ -1,23 +1,63 @@
 > [!IMPORTANT]
+> **フォーク元の作者からのお知らせ / A message from the upstream author**
+>
 > Due to the weakening Japanese yen, it has become increasingly difficult to afford not only the equipment needed to continue development, but even basic daily necessities. If you find this project useful, please consider supporting its development. Your help would mean a great deal.
 >
 > [Support this project on Buy Me a Coffee](https://buymeacoffee.com/eaglejp2b)
 
 # sdr2hdr
 
-[日本語](#日本語) · [English](#english) · [技術監査・測定結果](docs/AUDIT.md) · [Training](TRAINING_PLAN.md)
+[日本語](#日本語) · [クイックスタート](#quick-start) · [English](#english) · [Quick Start](#quick-start-1) · [変更履歴 / Changelog](docs/changelog/0.2.0.md)
 
 ## 日本語
 
-SDR 動画から 10 ビット HEVC Main 10 の HDR10 動画を作るオフライン変換ツールです。GUI での一括変換と CLI に対応します。入力の階調と色をもとに、線形光で局所的な明るさを調整します。SDR に記録されなかった光や、白飛びで失われた模様は復元できません。
+SDR 動画を HDR10 向けに変換する Python ツールです。GUI と CLI の両方を備えています。
 
-最初は短い範囲で `--tone reference --input-eotf bt1886` を試すと、一般的なテレビ向け SDR と比較しやすくなります。既定の `vivid` では画面全体が大きく明るくなることがあります。
+同梱の学習済みモデル `models/enhancement_model_reuse_v1.pt` を使って、手元の PC で変換できます。GUI では `AI Model` から選び、CLI では `--model-path` で指定します。
 
-### セットアップ
+### Overview
 
-Python 3.11 以降を使い、同じビルドの `ffmpeg` と `ffprobe` を PATH に置きます。版が違うと音声の開始時刻の解釈がずれることがあります。既定の AI 推論には PyTorch が必要です。GUI は Tkinter を使用します。FFmpeg は `-fps_mode`、`hevc_metadata` と使用する HEVC Main 10 エンコーダーに対応したビルドを用意してください。`zscale` 対応を推奨します。試験したバージョンと環境は[監査記録](docs/AUDIT.md)にあります。
+[jpneagle/sdr2hdr](https://github.com/jpneagle/sdr2hdr) をもとに、画質、変換速度、保存時の安全性を改善したフォークです。
 
-リポジトリのルートで実行します。Windows PowerShell の例です。
+- 入力は通常の SDR 動画です。PQ・HLG の HDR 動画は対象外です。
+- 出力は HDR10 メタデータ付きの HEVC Main 10（10 ビット）動画です。
+- GUI は複数の動画を順番に変換するキューに対応しています。
+- AI モデルは `models/` フォルダ内の `.pt` ファイルを使用します。
+
+### Differences
+
+[フォーク元の `e88923d`](https://github.com/jpneagle/sdr2hdr/tree/e88923d7e777b402db3fb3b188c803f57ddf747f) と同じモデルを使い、以下を改善しました。
+
+- **画質** — 髪の毛や細い線を保つため、元の解像度で明るさを補正します。場面の切り替わりで前のシーンの明るさを引きずりにくくしました。
+- **HDR10 と音声** — 映像から明るさの情報を測定します。音声と映像の開始時刻の差を反映し、音ずれを抑えます。
+- **速度** — CPU と NVIDIA GPU の両方で変換を高速化しました。[検証済み環境とパフォーマンス](#検証済み環境とパフォーマンス) に実測値を掲載しています。
+- **ファイル保護** — 保存前に変換結果を検査します。失敗やキャンセルで既存の出力を上書きしません。
+
+### Requirements
+
+- Python 3.11 以上。GUI には Tkinter が必要です。
+- 同じビルドの [FFmpeg と ffprobe](https://ffmpeg.org/download.html) を PATH に追加してください。`-fps_mode`、`hevc_metadata` と、10 ビット HEVC を出力できるエンコーダー（`libx265` 推奨）が必要です。
+- 既定の AI 処理には PyTorch 2.2 以上 2.16 未満が必要です。
+- RTX Video SDK 超解像を使う場合は、対応する NVIDIA RTX GPU と `nvidia-vfx` が必要です。
+- Intel OpenVINO 超解像を使う場合は、`openvino` と初回のモデル取得用のインターネット接続が必要です。
+- ハードウェアエンコードには、対応する GPU、ドライバーと、使用するエンコーダーに対応した FFmpeg が必要です。
+
+GUI の `Backend` は映像の処理方法、`Encoder` は動画の圧縮方法を選ぶ項目です。
+
+| OS | Backend | Encoder |
+| --- | --- | --- |
+| Windows | Auto、CUDA、XPU、CPU / NumPy、CPU / PyTorch | NVENC（既定）、QSV、libx265 |
+| macOS | Auto、MPS、CPU / NumPy、CPU / PyTorch | VideoToolbox（既定）、libx265 |
+| Linux | Auto、CUDA、XPU、CPU / NumPy、CPU / PyTorch | libx265（既定）、NVENC、QSV |
+| その他 | Auto、CPU / NumPy、CPU / PyTorch | libx265 |
+
+`Auto` は利用可能な GPU を優先します。CUDA や XPU を使う場合は、対応する [PyTorch](https://pytorch.org/get-started/locally/) を選んでください。GPU がない場合は `CPU / NumPy` と `libx265` の組み合わせで変換できます。
+
+対応する Intel GPU では `QSV (Fast on Intel)` で Quick Sync Video を使えます。ハードウェアエンコーダーの初期化失敗などを検出すると、既定では `libx265` で再試行します。
+
+### Setup
+
+[ソースの ZIP](https://github.com/ManjuYR/sdr2hdr/archive/refs/heads/main.zip) を展開するか Git で取得し、`pyproject.toml` があるフォルダで実行します。以下は Windows PowerShell の例です。
 
 ```powershell
 python -m venv .venv
@@ -27,106 +67,341 @@ ffmpeg -version
 ffprobe -version
 ```
 
-macOS と Linux では仮想環境を `source .venv/bin/activate` で有効にします。GPU を使う場合は、環境に合う [PyTorch ビルド](https://pytorch.org/get-started/locally/) を導入してください。パッケージの依存関係には、圧縮済み動画の時刻と HDR メタデータを扱う PyAV 14.2 以降が含まれます。
+macOS と Linux では 2 行目を `source .venv/bin/activate` に置き換えます。GPU 用の PyTorch を導入する場合は、仮想環境を有効にしてから 3 行目の前にインストールします。
 
-同梱モデルの推論には `torch.jit.load` が必要です。AI 推論には PyTorch 2.2 以上 2.16 未満、学習・書き出しには 2.6 以上 2.16 未満を使います。2.16.0 の CPU 版では同梱モデルを読み込めませんでした。
+RTX Video SDK 超解像も使う場合は、3 行目を次のコマンドに置き換えます。`nvidia-vfx` も導入されます。
 
-GUI と CLI は信頼できる TorchScript モデル `.pt` の指定が必須です。同梱の `models/enhancement_model_reuse_v1.pt` が使えます。`--backend numpy --ai-strength 0` と既定の FFmpeg スケーラーを使う場合は、モデルのパスを確認した後に推論を省くため、PyTorch なしでも変換できます。モデルはコードを実行できるため、出所の分からないファイルを読み込まないでください。学習途中のチェックポイントと ONNX は変換用のモデルとして指定できません。
+```powershell
+python -m pip install -e ".[ai,rtx]"
+```
 
-### 変換する
+Intel OpenVINO 超解像も使う場合は、3 行目を次のコマンドに置き換えます。
+
+```powershell
+python -m pip install -e ".[ai,intel]"
+```
+
+同梱モデルは次の場所にあります。
+
+```text
+models/
+  enhancement_model_reuse_v1.pt
+```
+
+### Quick Start
+
+#### GUI
 
 ```powershell
 python -m sdr2hdr.gui
 ```
 
-1. `Input`、`Output`、`AI Model` を選びます。モデル一覧は `models/` 直下の `.pt` を検索します。`SDR2HDR_MODELS_DIR` で場所を変更し、`Refresh` で再読込できます。
-2. `Preset`、`Tone`、`Input EOTF` を確認します。`AI Strength` はプリセットの変更時にその既定値へ戻ります。
-3. `Add To Queue` で現在の設定を登録します。`Add Files` で複数ファイルの登録、`Remove Selected` と `Clear Queue` で整理ができます。`Start Queue` で順に実行します。
-4. `FAILED` の場合はログに原因を記録し、次のジョブへ進みます。`Stop Current` で停止を要求すると `CANCELLING` になり、キャンセル後は残りのキューを停止します。
+インストール後は `sdr2hdr-gui` でも起動できます。テレビ向け SDR 動画を初めて変換する場合は、`Tone` を `reference`、`Input EOTF` を `bt1886` にすると、元の映像と明るさを比較しやすくなります。
 
-登録後に入力映像、外部音声、モデル、出力先のファイルが変わったことを検出すると、そのジョブは開始しません。ファイルを確認してから登録し直してください。
+- `Input` に元の動画、`Output` に新しい保存先を指定
+- `Preset` は既定で `portrait`
+- `Tone` は既定で `vivid`、`Input EOTF` は既定で `bt1886`
+- `Output Size` は既定で `Source`。高解像度出力が必要な場合は `2x`、`4x`、または `Custom`
+- `Custom` では `Target Size` に `3840 x 2160` のような偶数解像度を指定
+- `Upscale Engine` は既定で `FFmpeg Scaler`。RTX Video SDK を使う場合は `RTX Video SDK`、Intel OpenVINO 超解像を使う場合は `Intel OpenVINO SR` を選択
+- `AI Model` で `models/` 内の `.pt` を選択
+- `AI Strength` の既定値は `portrait` の場合 `0.25`
+- `Add To Queue` または `Add Files` でキューへ追加
+- `Start Queue` で順次変換
+- 完了後は `Open Output` で動画を、`Open Folder` で保存先を開く
 
-CLI の例です。最初のコマンドは最大 120 枚のプレビュー、次は全編の変換です。
+#### CLI
 
-```powershell
-sdr2hdr input.mp4 preview.mp4 --model-path models/enhancement_model_reuse_v1.pt --tone reference --input-eotf bt1886 --max-frames 120
-sdr2hdr input.mp4 output_hdr.mp4 --model-path models/enhancement_model_reuse_v1.pt --tone reference --input-eotf bt1886 --measure-decoded
-sdr2hdr --help
-```
-
-`python -m sdr2hdr.cli` でも起動できます。出力を省略すると入力名に `_hdr` を付け、WebM は MKV、MP4/M4V/MOV/MKV は元の拡張子、その他は MP4 を使います。
-
-**出力ファイルの扱い**　既存の出力先を指定して完了すると、そのファイルを置き換えます。処理中は出力先と同じボリュームに一時動画と最終ファイルを作るため、両方を置ける空き容量を確保してください。エラー時は既存の出力を保持します。キャンセル時は変換済みのフレームがあれば再生可能な部分出力を保存します。既存ファイルがある場合は `.partial` などを付け、実際の保存先を表示します。
-
-CLI では Ctrl+C を 1 回押し、保存先が表示されるまで待ちます。キャンセルの終了コードは 130 です。保存中にもう一度押すと中断されることがあります。部分出力が不要なら `--discard-partial-output-on-cancel` を指定します。
-
-### 画づくりと色管理
-
-| 設定 | 動作 |
-| --- | --- |
-| `--input-eotf` | GUI 既定は `bt1886`、CLI 既定は従来通り `srgb`。比較時は同じ値を指定します。`bt1886` は黒を 0 とするガンマ 2.4、`srgb` は sRGB の区分関数を使います。`auto` は sRGB タグまたは伝達タグのない RGB に sRGB、一般的なテレビ用 SDR に BT.1886 を選びます。タグによって `linear`、`gamma22`、`gamma28` にも対応し、解釈できない Log 等は自動選択を中止します。 |
-| `--tone` | `reference` は均一な拡散白を 203 cd/m² に配置し、周囲より明るい部分などに余裕を残します。`vivid` は既定の演出モードで白を目標ピークに置き、中間調もシーンに応じて調整します。 |
-| `--preset` | `portrait` が既定。肌、字幕、白飛び部分の保護や処理解像度、ピーク、AI の強さをまとめて選びます。 |
-| `--hdr-style` | `natural` が既定。`cinematic` はハイライトとディテールを強め、`night` は暗部の持ち上げを抑えます。 |
-| `--ai-strength` | 0〜1。基礎マップに加えるモデルの残差の重みです。0 ではニューラル推論を省略します。 |
-| `--peak-nits` | CLI でピークを変更します。上限 10,000 cd/m²、`reference` では 203 cd/m² 以上を指定します。 |
-
-| Preset | ピーク cd/m² | AI Strength | 解析倍率 |
-| --- | ---: | ---: | ---: |
-| `poc` | 600 | 0.15 | 0.75 |
-| `portrait` | 800 | 0.25 | 0.85 |
-| `balanced` | 1,000 | 0.30 | 1.00 |
-| `high` | 1,000 | 0.42 | 1.00 |
-
-入力の色域、YCbCr 行列、レンジは動画タグに従います。未指定の一般的な YUV はリミテッドレンジ、行列は原色タグと解像度から推定します。タグが不正確な素材では元の設定を確認してください。PQ/HLG 入力の再変換は拒否します。解析を縮小するプリセットでも補正は元解像度の映像に適用します。
-
-出力は BT.2020 原色、ST 2084 PQ、BT.2020 非定輝度行列、10 ビット 4:2:0、リミテッドレンジです。マスタリング表示情報は BT.2020/D65・最低 0.0001 cd/m²・選択ピークの仮想目標を表します。MaxCLL/MaxFALL は既定でディザ・符号化・FFmpeg の最終リサイズ前の線形 MaxRGB から集計します。`--measure-decoded` または GUI の `Measure MaxCLL and MaxFALL after encoding` を選ぶと、HEVC を全編再復号して集計します。色差の補間や圧縮で、復号ピークは指定値を超えることがあります。
-
-VFR 入力は推定した平均レートに基づき CFR に正規化します。音声は可能な場合にコピーし、出力形式に応じて非対応のトラックを AAC に変換します。字幕ストリーム・添付ファイル・チャプターは引き継ぎません。字幕保護は映像に焼き込まれた文字を対象とします。
-
-### 処理方法と速度
-
-- `--backend auto` は GPU を優先します。`--device auto` と FP32 を併用し、RTX Video を選んでいない場合、GPU のメモリ不足や一部の初期化エラーでは先頭から CPU に切り替えて再試行します。`numpy` と `torch-cpu` は CPU 用です。Windows と Linux では `cuda`、`xpu`、macOS では `mps` が選べます。明示したバックエンドが使えないときはエラーになります。`--device` で推論先を別に設定できます。
-- `--inference-precision fp32` が既定です。`fp16` は CUDA のモデル推論だけに適用します。同梱モデルを使う対象ジョブでは CUDA Graph を自動使用します。CLI の `--no-cuda-graphs` で無効化できます。Python API は他の CUDA 作業との競合を避けるため既定で無効です。
-- CUDA 版 PyTorch 2.14 系で NVRTC が使える場合、長い変換では PQ 符号化と 10 ビット 4:2:0 化をまとめて処理します。コンパイルできない場合や起動時の照合で値が異なる場合は通常の PyTorch 演算を使います。CLI では `--no-cuda-fusion` で無効にできます。
-- `--encoder` の CLI 既定は `libx265` です。`--x265-mode` は `preview`、`balanced`（既定）、`final`。GPU に応じて `hevc_nvenc`、`hevc_qsv`、`hevc_videotoolbox` も選べます。GUI の初期選択は Windows が NVENC、macOS が VideoToolbox、その他が libx265 です。認識できるハードウェアエンコーダー障害では libx265 で再試行します。CLI の `--no-fallback-to-x265-on-hardware-error` で抑止できます。
-- `--encoder hevc_nvenc` では `--nvenc-mode balanced`（既定、CQ 18）または `--nvenc-mode final`（CQ 14、High tier、上限 90 Mbps）を使用できます。GUI の `Speed/Quality` でも選べます。細かい動きの多い場面で圧縮誤差を抑えたい場合は `final` を試してください。容量が増え、再生側に High tier 対応が必要です。
-- 既定の出力は元サイズです。`--output-scale 2` または `--target-resolution 3840x2160` で変更します。倍率指定は最大 4 倍、明示サイズは縦横とも偶数です。4:2:0 用に奇数サイズの元映像は調整します。
+`input.mp4` を手元のファイル名に置き換えます。空白を含むパスは `"C:\My Videos\input.mp4"` のように引用符で囲みます。まずはテレビ向け SDR 動画の冒頭を最大 120 フレームだけ変換してみましょう。
 
 ```powershell
-sdr2hdr input.mp4 output_4k.mp4 --model-path models/enhancement_model_reuse_v1.pt --backend cuda --encoder hevc_nvenc --input-eotf bt1886 --target-resolution 3840x2160
+python -m sdr2hdr.cli input.mp4 preview.mp4 `
+  --model-path models\enhancement_model_reuse_v1.pt `
+  --tone reference --input-eotf bt1886 --max-frames 120
 ```
 
-| `--upscale-engine` | 準備と処理順 |
-| --- | --- |
-| `ffmpeg` | 既定。HDR 変換後に `--scaler lanczos`、`bicubic`、`bilinear` で拡大・縮小します。縮小は zscale があれば線形光で処理します。zscale がない場合の縮小と、拡大のみの場合は PQ 上で処理します。 |
-| `rtx-video` | 対応 RTX GPU と `python -m pip install -e ".[ai,rtx]"`。ジョブごとに NGX セッションを作り、HDR 変換前に拡大します。`--rtx-video-quality` は `low`、`medium`、`high`（既定）、`ultra`。 |
-| `intel-vino` | `python -m pip install -e ".[ai,intel]"`。HDR 変換前に OpenVINO で拡大します。`--intel-sr-model` は `sr-1032`（4 倍、既定）と `sr-1033`（3 倍）、`--intel-sr-device` は `AUTO`、`CPU`、`GPU` です。指定サイズに合わせて再サンプリングします。 |
-
-OpenVINO は初回に必要な [Open Model Zoo](https://github.com/openvinotoolkit/open_model_zoo) の FP16 モデルを取得し、サイズと SHA-384 を確認します。保存先は `~/.cache/sdr2hdr/intel_models/`、変更する場合は `SDR2HDR_INTEL_MODELS_DIR` を設定します。検証可能な既存の FP16/FP32 キャッシュも使えます。
-
-### 出力の確認
+同じ設定で全編を変換するには `--max-frames 120` を外し、出力名を変更します。次は既定の設定（`vivid`、`srgb`）で全編を変換する例です。
 
 ```powershell
-sdr2hdr-frames output_hdr.mp4 review --times 1,2 --hdr-preview
-sdr2hdr-compare input.mp4 output_hdr.mp4 comparison --count 4 --metrics-json comparison/metrics.json
+python -m sdr2hdr.cli input.mp4 output_hdr.mp4 --model-path models\enhancement_model_reuse_v1.pt
 ```
 
-`--hdr-tiff` は PQ の 16 ビット RGB、`--hdr-exr` は線形 BT.2020 の OpenEXR（1.0 が 1,000 cd/m²）です。SDR プレビューには固定露出の色調変換を使います。実際の明るさやハイライトは HDR 対応環境で確認してください。
+`output_path` を省略した場合は、入力ファイル名の末尾に `_hdr` を付けた名前が自動生成されます。次の例では `input_hdr.mp4` に保存されます。
 
-[既存の比較動画（YouTube）](https://youtu.be/2OFI6urxHxI) · [検証方法と制約](docs/AUDIT.md) · [学習と書き出し](TRAINING_PLAN.md)
+```powershell
+python -m sdr2hdr.cli input.mp4 --model-path models\enhancement_model_reuse_v1.pt
+```
+
+**既存の出力先を指定すると、変換成功時にファイルが置き換わります。** 元動画と異なる名前を使い、一時動画と完成品の両方を置ける空き容量を確保してください。
+
+### Sample Video
+
+フォーク元の比較サンプルです。左が元の SDR 映像、右が `sdr2hdr` で変換した HDR 映像です。
+
+[![SDR→HDR 比較サンプル](https://img.youtube.com/vi/2OFI6urxHxI/maxresdefault.jpg)](https://youtu.be/2OFI6urxHxI)
+
+このフォークの画質を確認するには、手元の動画を短く変換し、HDR10 対応の画面とプレーヤーで再生してください。
+
+### GUI
+
+#### Main Controls
+
+- `Preset`
+  - 既定値は `portrait`。ほかに `poc`、`balanced`、`high` を選択可能
+- `HDR Style`
+  - `natural`（既定）は標準、`cinematic` はハイライトと細部を強調、`night` は暗部の持ち上げを抑える設定
+- `Tone`
+  - `vivid`（既定）は SDR の白を目標ピークまで明るくする設定。`reference` は均一な白を 203 nits に置き、それ以上の明るさをハイライト用に確保
+- `Input EOTF`
+  - 放送・テレビ向け動画は `bt1886`（GUI の既定）、sRGB の画面収録は `srgb`。`auto` は元動画のタグと画素形式から選択
+- `Upscale Engine`
+  - `FFmpeg Scaler`（既定）、`RTX Video SDK`、または `Intel OpenVINO SR`
+  - `FFmpeg Scaler` は拡大と縮小に対応。超解像を使うには `Output Size` を `2x` などに変更。`RTX Video SDK` と `Intel OpenVINO SR` は HDR 変換前に SDR 映像を拡大
+- `Output Size`
+  - `Source`（既定）、`2x`、`4x`、`Custom` から出力解像度を選択
+- `Target Size`
+  - `Output Size` が `Custom` の場合に使用する明示的な偶数解像度
+- `Scaler`
+  - 既定値は `Lanczos`。`FFmpeg Scaler` で拡大・縮小する方法を選択
+- `SR Settings`
+  - RTX Video SDK では品質を `Low`、`Medium`、`High`（既定）、`Ultra` から選択
+  - Intel OpenVINO SR ではモデル（`sr-1032` または `sr-1033`）と処理先（`AUTO`、`CPU`、`GPU`）を選択
+- `Encoder`
+  - 環境に応じて `libx265`、`NVENC`、`QSV`、`VideoToolbox` を選択
+- `Speed/Quality`
+  - `libx265` は `Preview`、`Balanced`（既定）、`Final`。`NVENC` は `balanced`（既定）、`final`
+  - `final` はファイルが大きくなる場合があります。NVENC の `final` には High tier 対応の再生環境が必要です。
+- `Backend`
+  - 通常は `Auto`。隣の精度設定は `fp32` が既定で、CUDA での AI 推論には `fp16` も選択可能
+- `AI Model`
+  - `models/` 直下の `.pt` をプルダウン表示
+- `Refresh`
+  - `models/` を再スキャン
+- `AI Strength`
+  - 0〜1 で AI による補正の強さを調整。プリセットを変えるとその既定値に戻ります。
+- `Measure MaxCLL and MaxFALL after encoding (extra decode pass)`
+  - 映像の最大輝度（MaxCLL）と、各フレームの平均輝度の最大値（MaxFALL）を測ります。既定では圧縮前に測ります。オンにすると圧縮後の映像を全編読み直すため、処理時間が延びます。
+
+#### Preset / HDR Style / Tone の使い分け
+
+3 つとも絵に影響しますが、役割が異なります。
+
+- `Preset` は **何を変換するか** で選びます。人物中心なら `portrait` から試してください。
+- `HDR Style` は **仕上がりの雰囲気** で選びます。迷ったら `natural` がおすすめです。
+- `Tone` は **明るさの基準** です。明るさの変化を強く出すなら `vivid`、白い服や雲が明るすぎると感じたら `reference` を試してください。
+
+`Input EOTF` は素材に合わせて選びます。**GUI の既定は `bt1886`、CLI の既定は `srgb`** です。両方で見た目を比較するときは同じ値にそろえてください。
+
+GUI ではこれらの項目にマウスを乗せると説明が表示されます。
+
+#### Queue
+
+GUI は複数ジョブの連続実行に対応しています。
+
+- `Add To Queue`
+  - 現在の入力と設定をキューに追加
+- `Add Files`
+  - 同じ設定で複数ファイルを追加。出力名は入力ごとに自動生成
+- `Remove Selected`
+  - 選択中の項目をキューから削除
+- `Clear Queue`
+  - キューを全削除
+- `Start Queue`
+  - キューを順に処理。待機中の項目がなければ現在の設定で変換を開始
+- `Stop Current`
+  - 実行中のジョブを中止し、残りのキューを一時停止
+
+#### Queue Status
+
+キューには次の 7 種類の状態が表示されます。
+
+- `QUEUED` 待機中
+- `STARTING` 準備中
+- `RUNNING` 変換中
+- `CANCELLING` 中止処理中
+- `OK` 完了
+- `FAILED` 失敗
+- `CANCELLED` 中止済み
+
+`Stop Current` を押した場合は、まず `CANCELLING` になり、終了時に `CANCELLED` へ確定します。
+
+ジョブが `FAILED` になると、原因が `Log` に記録され、通常は次のジョブに進みます。登録後に入力動画、モデル、出力先の変更を検出した場合は、そのジョブを実行しません。ファイルを確認して登録し直してください。
+
+#### Cancel Behavior
+
+- 処理済みのフレームがあれば、変換できたところまで保存を試みます。保存先に同名のファイルがある場合は `output.partial.mp4` などの別名を使います。
+- 部分保存に成功すると `Partial output saved to` に続いて実際の保存先が表示されます。
+- 残りのジョブは `Start Queue` で再開できます。中止したジョブを最初からやり直す場合は、もう一度キューに追加します。
+
+### CLI
+
+`python -m sdr2hdr.cli --help` で全オプションを確認できます。インストール後は `sdr2hdr` コマンドでも起動できます。
+
+- `input_path` は必須
+- `output_path` は省略可能。MP4、M4V、MOV、MKV は元の拡張子、WebM は MKV、その他は MP4 を使用
+- `--model-path` は必須。信頼できる TorchScript モデル（`.pt`）を指定
+- `--preset` の既定値は `portrait`
+- `--hdr-style` は `natural`（既定）、`cinematic`、`night`
+- `--backend` は `auto`（既定）、`numpy`、`torch-cpu`、`cuda`、`xpu`、`mps`
+- `--encoder` は `libx265`（CLI の既定）、`hevc_nvenc`、`hevc_qsv`、`hevc_videotoolbox`
+- `--x265-mode` は `preview`、`balanced`（既定）、`final`。`--nvenc-mode` は `balanced`（既定）、`final`
+- `--ai-strength` は 0〜1。省略時はプリセットに従い、`portrait` では `0.25`
+- `--tone` は `vivid`（既定）または `reference`。`--peak-nits` で目標ピークを変更可能
+- `--input-eotf` は `srgb`（CLI の既定）、`bt1886`、`auto`、`linear`、`gamma22`、`gamma28`
+- `--max-frames 120` は先頭から最大 120 フレームを出力。`--measure-decoded` は圧縮後の明るさ情報を測定
+- `--upscale-engine` は `ffmpeg`（既定）、`rtx-video`、または `intel-vino`
+- `--output-scale` は出力の拡大・縮小倍率（既定 `1.0`、最大 `4.0`）。`2.0` で 1080p から 4K へ拡大
+- `--target-resolution` は `3840x2160` のように偶数の幅と高さを指定。倍率を変える場合はどちらか一方を使用
+- `--scaler` は `lanczos`（既定）、`bicubic`、`bilinear`
+- `--rtx-video-quality` は RTX Video SDK 使用時の超解像品質。`low`、`medium`、`high`（既定）、`ultra`
+- `--intel-sr-model` は Intel OpenVINO 超解像モデル。`sr-1032`（既定、4 倍）または `sr-1033`（3 倍）
+- `--intel-sr-device` は Intel OpenVINO 推論デバイス。`AUTO`（既定）、`CPU`、`GPU`
+
+1080p の動画を `libx265` と Lanczos で 4K に拡大する例です。
+
+```powershell
+python -m sdr2hdr.cli input.mp4 output_4k.mp4 `
+  --preset portrait `
+  --backend auto `
+  --encoder libx265 `
+  --x265-mode balanced `
+  --model-path models\enhancement_model_reuse_v1.pt `
+  --ai-strength 0.25 `
+  --output-scale 2.0 `
+  --scaler lanczos
+```
+
+NVIDIA GPU で映像を処理し、NVENC で圧縮した映像の明るさを測定する例です。
+
+```powershell
+python -m sdr2hdr.cli input.mp4 output_nvenc.mp4 `
+  --model-path models\enhancement_model_reuse_v1.pt `
+  --backend cuda --encoder hevc_nvenc `
+  --tone reference --input-eotf bt1886 --measure-decoded
+```
+
+RTX Video SDK 超解像で幅と高さを 2 倍にする例です。
+
+```powershell
+python -m sdr2hdr.cli input.mp4 output_rtx.mp4 `
+  --model-path models\enhancement_model_reuse_v1.pt `
+  --upscale-engine rtx-video `
+  --output-scale 2.0 `
+  --rtx-video-quality high
+```
+
+Intel OpenVINO 超解像で 1080p から 4K に拡大する例です。処理先は `AUTO` で自動選択します。
+
+```powershell
+python -m sdr2hdr.cli input.mp4 output_intel.mp4 `
+  --model-path models\enhancement_model_reuse_v1.pt `
+  --upscale-engine intel-vino `
+  --intel-sr-model sr-1032 `
+  --intel-sr-device AUTO `
+  --target-resolution 3840x2160
+```
+
+Intel OpenVINO 超解像は、初回に必要な Open Model Zoo のモデルを `~/.cache/sdr2hdr/intel_models/` にダウンロードします。保存先は `SDR2HDR_INTEL_MODELS_DIR` で変更できます。
+
+CLI で中止するときは `Ctrl+C` を 1 回押し、中止処理が終わるまで待ちます。部分保存に成功すると保存先が表示されます。部分保存が不要な場合は `--discard-partial-output-on-cancel` を指定してください。
+
+### Models
+
+- GUI は `models/` フォルダを参照します。
+- 参照先は環境変数 `SDR2HDR_MODELS_DIR` で上書きできます。
+- 読み込むのは `.pt` ファイルのみです。
+- CLI では `--model-path` に明示指定します。
+
+モデルが一覧にないときは、配置先を確認して `Refresh` を押してください。出所の分からないモデルは読み込まないでください。
+
+複数のモデルを使う場合は、ファイル名に日付やバージョンを入れると見分けやすくなります。
+
+### Notes
+
+- 画面全体が明るすぎる場合は `reference` を試し、暗部のノイズが目立つ場合は `HDR Style` を `night` に変更して比較してください。SDR で白飛びした模様は復元できません。
+- 明るさの上限を数値で指定したい場合は、CLI の `--peak-nits` を使います。
+- 可変フレームレート（VFR）の動画は、平均フレームレートに合わせた固定フレームレート（CFR）に変換します。
+- 空や暗部のグラデーションに段差が出にくいよう、ディザリングを適用します。
+- 音声は可能な限りコピーし、保存形式に応じて一部を AAC に変換します。字幕トラック、チャプター、添付ファイルは引き継ぎません。字幕の保護は映像に焼き込まれた文字が対象です。
+- `.onnx` や学習途中のチェックポイントは変換用モデルに使えません。`--backend numpy --ai-strength 0` で AI 推論を省く場合も `.pt` の指定は必要です。
+
+### Benchmarks
+
+Windows 11、Ryzen 9 9950X3D、GeForce RTX 5080、Python 3.13、PyTorch 2.14.1（CUDA 13.0）で測定しました。原寸、同じモデル、`portrait`、`natural`、`vivid`、BT.1886、FP32 で、ウォームアップ 1 回を除く 5 回の中央値です。
+
+| 入力と処理方法 | フォーク元（`e88923d`） | このフォーク |
+| --- | ---: | ---: |
+| 1080p・CUDA / NVENC | 25.99 fps | 99.07 fps |
+| 2160p・CUDA / NVENC | 6.77 fps | 22.61 fps |
+| 360p・CPU / x265 | 9.70 fps | 31.95 fps |
+
+短い動画での実測値です。4K では 30 fps に届かず、同じ圧縮設定でも出力ファイルは大きくなりました。別の試験で RTX Video SDK と OpenVINO（CPU）による超解像も確認しました。[測定条件と画質の検証](docs/AUDIT.md)
+
+### Untested
+
+MPS、XPU、VideoToolbox の実機動作と、QSV でのエンコード成功は未確認です。QSV は初期化失敗時に x265 に切り替わることを確認しました。校正済みの HDR 画面での表示や、同じ場面の HDR 原版との一致は評価していません。
+
+### TODO
+
+- 4K 動画の変換時間の短縮
+- 暗部のノイズや字幕の縁の色にじみの低減
+- 実写映像や、複数の HDR 対応テレビ・プレーヤーでの再生確認
+
+[技術資料](docs/TECHNICAL.md) · [モデルの学習](TRAINING_PLAN.md)
+
+### License
+
+This project is licensed under the MIT License.
 
 ## English
 
-Convert SDR video to 10-bit HEVC Main 10 HDR10 with the desktop queue or the command line. The processor adjusts local brightness in linear light. Highlight expansion is an estimate. Detail lost to clipping in the SDR source cannot be recovered.
+`sdr2hdr` is a Python tool for converting SDR video to HDR10. It provides both a GUI and a CLI.
 
-For a conservative starting point with TV footage, try `--tone reference --input-eotf bt1886` on a short preview. The default `vivid` treatment can raise the brightness of the entire image.
+Use the bundled TorchScript model `models/enhancement_model_reuse_v1.pt` to convert video on your computer. Select it under `AI Model` in the GUI or pass its path with `--model-path` in the CLI.
 
-### Installation
+### Overview
 
-Use Python 3.11 or newer and put `ffmpeg` and `ffprobe` from the same build on PATH. Different versions can disagree on the audio start time. Default AI inference requires PyTorch. The GUI uses Tkinter. Choose a build with `-fps_mode`, `hevc_metadata` and the HEVC Main 10 encoder you need. A build with `zscale` is recommended. The package installs PyAV 14.2 or newer for packet timestamps and HDR metadata.
+This is an enhanced fork of [jpneagle/sdr2hdr](https://github.com/jpneagle/sdr2hdr) with improvements to picture quality, conversion speed and file handling.
 
-Run these commands from the repository root in Windows PowerShell. Activate the environment with `source .venv/bin/activate` on Linux or macOS.
+- Use ordinary SDR video as input. PQ and HLG sources are already HDR and are rejected.
+- Output is 10-bit HEVC Main 10 video with HDR10 metadata.
+- The GUI supports queued batch processing.
+- AI models are loaded from `.pt` files in the `models/` folder.
+
+### Differences
+
+This fork uses the same model as [upstream `e88923d`](https://github.com/jpneagle/sdr2hdr/tree/e88923d7e777b402db3fb3b188c803f57ddf747f).
+
+- **Picture quality** — Brightness adjustments preserve fine lines and hair by working at source resolution. Scene changes are less likely to carry brightness adjustments from the last shot.
+- **HDR10 and audio** — The converter measures light levels from the picture and accounts for the start times of video and audio tracks.
+- **Speed** — CPU and NVIDIA GPU conversion are faster in the [tested configurations](#tested-environment-and-performance).
+- **File safety** — The converter checks the finished file before replacing the destination. Failed or cancelled jobs leave existing exports intact.
+
+### Requirements
+
+- Python 3.11 or newer, with Tkinter for the GUI.
+- Matching [FFmpeg and ffprobe](https://ffmpeg.org/download.html) builds on PATH. Choose a build with `-fps_mode`, `hevc_metadata` and a 10-bit HEVC encoder such as `libx265`.
+- PyTorch 2.2 or newer and below 2.16 for the default AI settings.
+- A compatible NVIDIA RTX GPU and `nvidia-vfx` for RTX Video SDK super resolution.
+- `openvino` and internet access for the initial Intel OpenVINO model download.
+- Compatible hardware, drivers and an FFmpeg build with the chosen encoder for hardware encoding.
+
+In the GUI, `Backend` selects how frames are processed. `Encoder` selects how the result is compressed.
+
+| OS | Backend | Encoder |
+| --- | --- | --- |
+| Windows | Auto, CUDA, XPU, CPU / NumPy, CPU / PyTorch | NVENC (default), QSV, libx265 |
+| macOS | Auto, MPS, CPU / NumPy, CPU / PyTorch | VideoToolbox (default), libx265 |
+| Linux | Auto, CUDA, XPU, CPU / NumPy, CPU / PyTorch | libx265 (default), NVENC, QSV |
+| Other | Auto, CPU / NumPy, CPU / PyTorch | libx265 |
+
+`Auto` prefers a GPU when available. Install a compatible [PyTorch build](https://pytorch.org/get-started/locally/) for CUDA or XPU. On a CPU-only machine, choose `CPU / NumPy` and `libx265`.
+
+On supported Intel GPUs, select `QSV (Fast on Intel)` for Quick Sync Video. By default the converter retries with `libx265` if it detects a hardware encoder failure such as an initialization error.
+
+### Setup
+
+Clone the repository or extract the [source ZIP](https://github.com/ManjuYR/sdr2hdr/archive/refs/heads/main.zip). Run these commands beside `pyproject.toml` in Windows PowerShell.
 
 ```powershell
 python -m venv .venv
@@ -136,92 +411,288 @@ ffmpeg -version
 ffprobe -version
 ```
 
-For GPU acceleration install the appropriate [PyTorch build](https://pytorch.org/get-started/locally/). Both interfaces require a trusted TorchScript `.pt` model, such as `models/enhancement_model_reuse_v1.pt` from this repository. With `--backend numpy --ai-strength 0` and the FFmpeg scaler, the converter checks the model path and skips inference, so PyTorch is optional. Models can execute code. Use only files from trusted sources. The converter cannot use training checkpoints or ONNX files directly.
+On macOS or Linux, replace the second line with `source .venv/bin/activate`. For GPU acceleration, install your GPU build of PyTorch in the virtual environment before running the third line.
 
-The bundled model requires `torch.jit.load`. Use PyTorch 2.2 or newer for AI inference and 2.6 or newer for training and export, all below 2.16. The 2.16.0 CPU build could not load this model.
+For RTX Video SDK super resolution, replace the third line with the following command. It also installs `nvidia-vfx`.
 
-### Quick start
+```powershell
+python -m pip install -e ".[ai,rtx]"
+```
+
+For Intel OpenVINO super resolution, use this command for the third line.
+
+```powershell
+python -m pip install -e ".[ai,intel]"
+```
+
+The bundled model is here.
+
+```text
+models/
+  enhancement_model_reuse_v1.pt
+```
+
+### Quick Start
+
+#### GUI
 
 ```powershell
 python -m sdr2hdr.gui
 ```
 
-Choose the input, destination, preset, tone, input EOTF and AI model. The GUI searches `models/` for `.pt` files. Set `SDR2HDR_MODELS_DIR` to change that directory and use **Refresh** to rescan. Selecting a preset resets the strength slider to its default.
+You can also launch the installed `sdr2hdr-gui` command. For TV footage, try `reference` with `bt1886` to make it easier to compare brightness with the source.
 
-Use **Add To Queue** for the current settings or **Add Files** for several clips. **Remove Selected** and **Clear Queue** let you edit the list. **Start Queue** runs jobs sequentially. A failed job is logged and the queue advances. **Stop Current** requests cancellation and pauses the remaining queue.
+- Set `Input` and choose a new path for `Output`
+- `Preset` defaults to `portrait`
+- `Tone` defaults to `vivid` and `Input EOTF` defaults to `bt1886`
+- `Output Size` defaults to `Source`. Choose `2x`, `4x` or `Custom` to resize the output
+- `Custom` uses `Target Size`, such as `3840 x 2160`, and requires even dimensions
+- `Upscale Engine` defaults to `FFmpeg Scaler`. Select `RTX Video SDK` or `Intel OpenVINO SR` for super resolution
+- Select a `.pt` model from `AI Model`
+- `AI Strength` defaults to `0.25` with `portrait`
+- Add jobs with `Add To Queue` or `Add Files`
+- Run them with `Start Queue`
+- Use `Open Output` to play the result or `Open Folder` to see where it was saved
 
-If the app detects a change to the input video, external audio, model or destination while a job is waiting, it skips that job and reports the error. Check the files and add the job again.
+#### CLI
 
-For a 120-frame preview or a full conversion with decoded light-level measurement, run the following commands. `python -m sdr2hdr.cli` also works.
-
-```powershell
-sdr2hdr input.mp4 preview.mp4 --model-path models/enhancement_model_reuse_v1.pt --tone reference --input-eotf bt1886 --max-frames 120
-sdr2hdr input.mp4 output_hdr.mp4 --model-path models/enhancement_model_reuse_v1.pt --tone reference --input-eotf bt1886 --measure-decoded
-sdr2hdr --help
-```
-
-Omit the output path to append `_hdr` to the source stem. MP4, M4V, MOV and MKV keep their extension. WebM becomes MKV. Other inputs default to MP4.
-
-**File handling.** A completed conversion replaces an existing destination. Reserve space on the destination volume for the intermediate and final video. Errors leave the existing output in place. After cancellation, the app saves any frames already processed and uses a separate name such as `.partial.mp4` when the destination exists.
-
-In the CLI, press Ctrl+C once and wait for the app to report the saved path. Cancellation returns exit code 130. A second interrupt can stop the save. Use `--discard-partial-output-on-cancel` to skip saving partial output.
-
-### Picture settings
-
-| Option | Meaning |
-| --- | --- |
-| `--input-eotf` | The GUI defaults to `bt1886` (gamma 2.4 with zero black) and the CLI to `srgb` (piecewise sRGB). Set both explicitly to compare images. `auto` selects sRGB for an sRGB tag or untagged RGB, BT.1886 for typical SDR video, and `linear`, `gamma22` or `gamma28` when tagged accordingly. It rejects unsupported tags such as log curves. |
-| `--tone` | `reference` places flat diffuse white at 203 cd/m² with room above it for isolated highlights. The default `vivid` maps white to the preset peak and adapts midtones to the scene. |
-| `--preset` | Selects peak, protection for skin, text and clipped whites, analysis scale and AI defaults. Corrections are applied at source resolution even when the analysis is smaller. |
-| `--hdr-style` | `natural` is the default. `cinematic` emphasizes highlights and detail. `night` limits shadow lift. |
-| `--ai-strength` | Weight of the learned residual added to the base maps, from 0 to 1. Zero skips model inference. |
-| `--peak-nits` | CLI override, up to 10,000 cd/m². Use at least 203 cd/m² with `reference`. |
-
-| Preset | Peak cd/m² | AI Strength | Analysis scale |
-| --- | ---: | ---: | ---: |
-| `poc` | 600 | 0.15 | 0.75 |
-| `portrait` (default) | 800 | 0.25 | 0.85 |
-| `balanced` | 1,000 | 0.30 | 1.00 |
-| `high` | 1,000 | 0.42 | 1.00 |
-
-The decoder uses source primaries, YCbCr matrix and range tags. Ordinary untagged YUV defaults to limited range with a matrix inferred from primaries or dimensions. Check incorrectly tagged sources before converting. PQ and HLG inputs are rejected.
-
-Output uses BT.2020 primaries, ST 2084 PQ, BT.2020 non-constant luminance, 10-bit 4:2:0 and limited range. Mastering metadata describes a nominal BT.2020/D65 target from 0.0001 cd/m² to the selected peak. By default MaxCLL and MaxFALL come from linear MaxRGB before dithering, compression and any final FFmpeg resize. Use `--measure-decoded` or **Measure MaxCLL and MaxFALL after encoding** for an extra pass over the actual HEVC frames. Chroma reconstruction and compression can produce peaks above the target.
-
-Variable-rate inputs are conformed to CFR using the estimated average rate. The muxer copies compatible audio tracks and uses AAC for certain incompatible tracks. It omits subtitle streams, attachments and chapters. The subtitle mask is for text already visible in the picture.
-
-### Processing, encoding and scaling
-
-- `--backend auto` prefers an available GPU. With `--device auto` and FP32, a GPU memory shortage or a recognized initialization failure restarts conversion on the CPU, except when using RTX Video. CPU options are `numpy` and `torch-cpu`. Windows and Linux support `cuda` and `xpu`, macOS supports `mps`. An unavailable explicitly requested backend produces an error. Use `--device` to override model placement.
-- `--inference-precision fp32` is the default. `fp16` applies to CUDA inference only. Eligible jobs using the bundled model automatically use CUDA graphs. Disable them with `--no-cuda-graphs` in the CLI. Python API callers must opt in and keep unrelated CUDA work idle during capture.
-- Longer jobs on CUDA builds of PyTorch 2.14 can use NVRTC to fuse PQ encoding and 10-bit 4:2:0 packing. If compilation fails or a startup comparison differs, the converter uses ordinary PyTorch operations. Pass `--no-cuda-fusion` to disable fusion.
-- `--encoder libx265` is the CLI default. Choose `--x265-mode preview`, `balanced` (default) or `final`. Hardware choices include `hevc_nvenc`, `hevc_qsv` and `hevc_videotoolbox`. GUI defaults are NVENC on Windows, VideoToolbox on macOS and libx265 elsewhere. Recognized hardware encoder failures trigger a retry with libx265 unless `--no-fallback-to-x265-on-hardware-error` is set.
-- With `--encoder hevc_nvenc`, choose `--nvenc-mode balanced` (default, CQ 18) or `--nvenc-mode final` (CQ 14, High tier, 90 Mbps ceiling). Both are available under `Speed/Quality` in the GUI. Final can reduce compression errors in complex scenes. It uses more storage and requires High tier playback support.
-- The output defaults to source size. Use `--output-scale 2` (up to 4×) or `--target-resolution 3840x2160` (even dimensions). Odd source sizes are adjusted for 4:2:0.
+Replace `input.mp4` with your file. Quote paths that contain spaces, such as `"C:\My Videos\input.mp4"`. For a short preview of TV footage, try the first 120 frames.
 
 ```powershell
-sdr2hdr input.mp4 output_4k.mp4 --model-path models/enhancement_model_reuse_v1.pt --backend cuda --encoder hevc_nvenc --input-eotf bt1886 --target-resolution 3840x2160
+python -m sdr2hdr.cli input.mp4 preview.mp4 `
+  --model-path models\enhancement_model_reuse_v1.pt `
+  --tone reference --input-eotf bt1886 --max-frames 120
 ```
 
-| `--upscale-engine` | Requirements and processing order |
-| --- | --- |
-| `ffmpeg` | Default. Resize after HDR processing with `--scaler lanczos`, `bicubic` or `bilinear`. Reductions use linear light when zscale is available. Enlargements and the fallback without zscale use PQ values. |
-| `rtx-video` | Compatible RTX GPU and `python -m pip install -e ".[ai,rtx]"`. One NGX session per job, before HDR conversion. Choose `--rtx-video-quality low`, `medium`, `high` (default) or `ultra`. |
-| `intel-vino` | `python -m pip install -e ".[ai,intel]"`. OpenVINO SR before HDR conversion with `--intel-sr-model sr-1032` (4×, default) or `sr-1033` (3×), then resampling to the target. Use `--intel-sr-device AUTO`, `CPU` or `GPU`. |
-
-OpenVINO downloads missing FP16 files from [Open Model Zoo](https://github.com/openvinotoolkit/open_model_zoo) on first use. File lengths and SHA-384 values are checked, including existing FP16/FP32 caches. The default cache is `~/.cache/sdr2hdr/intel_models/`. Override it with `SDR2HDR_INTEL_MODELS_DIR`.
-
-### Review
+To convert the entire file with these settings, remove `--max-frames 120` and choose another output name. The following command uses the default settings (`vivid` and `srgb`) for the whole file.
 
 ```powershell
-sdr2hdr-frames output_hdr.mp4 review --times 1,2 --hdr-preview
-sdr2hdr-compare input.mp4 output_hdr.mp4 comparison --count 4 --metrics-json comparison/metrics.json
+python -m sdr2hdr.cli input.mp4 output_hdr.mp4 --model-path models\enhancement_model_reuse_v1.pt
 ```
 
-`--hdr-tiff` writes 16-bit PQ RGB. `--hdr-exr` writes linear BT.2020 OpenEXR with 1.0 representing 1,000 cd/m². SDR previews use fixed exposure. Check brightness and highlights on an HDR display.
+If `output_path` is omitted, the tool appends `_hdr` to the name. This example creates `input_hdr.mp4`.
 
-[Earlier comparison video on YouTube](https://youtu.be/2OFI6urxHxI) · [Audit, measurements and limitations (Japanese)](docs/AUDIT.md) · [Training and export](TRAINING_PLAN.md)
+```powershell
+python -m sdr2hdr.cli input.mp4 --model-path models\enhancement_model_reuse_v1.pt
+```
 
-## License
+**A successful conversion replaces an existing destination.** Choose a path separate from the source and reserve enough space for the temporary video and the finished file.
+
+### Sample Video
+
+This example from the upstream project shows the original SDR video on the left and the converted HDR video on the right.
+
+[![SDR to HDR comparison sample](https://img.youtube.com/vi/2OFI6urxHxI/maxresdefault.jpg)](https://youtu.be/2OFI6urxHxI)
+
+To evaluate this fork, convert a short clip and play it on an HDR10 display with an HDR-capable player.
+
+### GUI
+
+#### Main Controls
+
+- `Preset`
+  - `portrait` is the default. Other choices are `poc`, `balanced` and `high`
+- `HDR Style`
+  - Start with `natural` (default). Use `cinematic` to emphasize highlights and detail or `night` to limit shadow lift
+- `Tone`
+  - `vivid` (default) maps SDR white to the target peak. `reference` places flat white at 203 nits and leaves room for highlights
+- `Input EOTF`
+  - Use `bt1886` (GUI default) for TV footage and `srgb` for sRGB screen recordings. `auto` reads the source tags and pixel format
+- `Upscale Engine`
+  - `FFmpeg Scaler` (default), `RTX Video SDK`, or `Intel OpenVINO SR`
+  - Use `FFmpeg Scaler` to enlarge or reduce the image. For super resolution, choose a larger `Output Size` such as `2x`. RTX Video SDK and Intel OpenVINO SR enlarge SDR frames before HDR conversion
+- `Output Size`
+  - `Source` (default), `2x`, `4x`, or `Custom`
+- `Target Size`
+  - Exact even output resolution used when `Output Size` is `Custom`
+- `Scaler`
+  - Select the resampling method for `FFmpeg Scaler`. The default is `Lanczos`
+- `SR Settings`
+  - RTX Video SDK offers `Low`, `Medium`, `High` (default) and `Ultra` quality
+  - Intel OpenVINO SR offers the `sr-1032` and `sr-1033` models and the `AUTO`, `CPU` and `GPU` devices
+- `Encoder`
+  - `libx265`, `NVENC`, `QSV` or `VideoToolbox` depending on platform
+- `Speed/Quality`
+  - For `libx265` choose `Preview`, `Balanced` (default) or `Final`. For NVENC choose `balanced` (default) or `final`
+  - Final mode can increase file size. NVENC `final` requires High tier playback support
+- `Backend`
+  - Start with `Auto`. The adjacent precision control defaults to `fp32`. CUDA model inference also supports `fp16`
+- `AI Model`
+  - Dropdown populated from `.pt` files in `models/`
+- `Refresh`
+  - Rescans `models/`
+- `AI Strength`
+  - Adjust the model's contribution from 0 to 1. Changing presets resets the slider to the preset default
+- `Measure MaxCLL and MaxFALL after encoding (extra decode pass)`
+  - Decode the entire video to measure its peak and maximum frame-average light levels after compression. This takes longer than the default measurement before compression
+
+#### Choosing between Preset, HDR Style, and Tone
+
+All three affect the picture, but they answer different questions.
+
+- Choose `Preset` for **what you are converting**. Start with `portrait` for people.
+- Choose `HDR Style` for **the look you want**. Try `natural` if unsure.
+- Choose `Tone` for **brightness**. Use `vivid` for a stronger effect or try `reference` if white clothes or clouds look too bright.
+
+Choose `Input EOTF` to match the source. **The GUI defaults to `bt1886` and the CLI to `srgb`.** Set the same value in both when comparing results.
+
+Hover over these controls in the GUI to see tips.
+
+#### Queue
+
+The GUI supports multi-job queue execution.
+
+- `Add To Queue`
+  - Adds the current form values to the queue
+- `Add Files`
+  - Adds multiple files with the same settings and generates a destination for each input
+- `Remove Selected`
+  - Removes selected queue items
+- `Clear Queue`
+  - Clears the queue
+- `Start Queue`
+  - Processes queued jobs in order. If no jobs are waiting, starts a conversion with the current settings
+- `Stop Current`
+  - Cancels the current job and pauses the remaining queue
+
+#### Queue Status
+
+The queue displays seven states.
+
+- `QUEUED` Waiting
+- `STARTING` Preparing
+- `RUNNING` Converting
+- `CANCELLING` Stopping
+- `OK` Completed
+- `FAILED` Failed
+- `CANCELLED` Cancelled
+
+If you press `Stop Current`, the job first moves to `CANCELLING` and then settles on `CANCELLED`.
+
+When a job becomes `FAILED`, the error is written to `Log` and the queue normally advances. If the converter detects changes to an input, model or destination while a job is waiting, it skips that job. Check the files and add the job again.
+
+#### Cancel Behavior
+
+- If any frames have been processed, the converter tries to save them. If the destination already exists, it chooses a separate name such as `output.partial.mp4`.
+- After a successful partial save, the GUI displays `Partial output saved to` followed by the actual path.
+- Click `Start Queue` to continue with the remaining jobs. Add the cancelled job again to restart it from the beginning.
+
+### CLI
+
+Run `python -m sdr2hdr.cli --help` for all options. The installed `sdr2hdr` command also works.
+
+- `input_path` is required
+- `output_path` is optional. MP4, M4V, MOV and MKV retain their extensions. WebM becomes MKV. Other inputs default to MP4
+- `--model-path` is required and must point to a trusted TorchScript `.pt` model
+- `--preset` defaults to `portrait`
+- `--hdr-style` is `natural` (default), `cinematic`, or `night`
+- `--backend` supports `auto` (default), `numpy`, `torch-cpu`, `cuda`, `xpu` and `mps`
+- `--encoder` supports `libx265` (CLI default), `hevc_nvenc`, `hevc_qsv` and `hevc_videotoolbox`
+- `--x265-mode` supports `preview`, `balanced` (default) and `final`. `--nvenc-mode` supports `balanced` (default) and `final`
+- `--ai-strength` ranges from 0 to 1. The default comes from the preset and is `0.25` for `portrait`
+- `--tone` is `vivid` (default) or `reference`. Use `--peak-nits` to change the target peak
+- `--input-eotf` supports `srgb` (CLI default), `bt1886`, `auto`, `linear`, `gamma22` and `gamma28`
+- `--max-frames 120` limits the output to the first 120 frames. `--measure-decoded` measures light levels after compression
+- `--upscale-engine` is `ffmpeg` (default), `rtx-video`, or `intel-vino`
+- `--output-scale` sets the output size multiplier (default `1.0`, maximum `4.0`). Use `2.0` for 1080p to 4K
+- `--target-resolution` sets an exact even size such as `3840x2160`. Choose either a scale factor or a target size
+- `--scaler` is `lanczos` (default), `bicubic`, or `bilinear`
+- `--rtx-video-quality` offers `low`, `medium`, `high` (default) and `ultra`
+- `--intel-sr-model` selects `sr-1032` (default, 4x) or `sr-1033` (3x)
+- `--intel-sr-device` selects `AUTO` (default), `CPU` or `GPU`
+
+Use `libx265` and Lanczos to upscale a 1080p video to 4K.
+
+```powershell
+python -m sdr2hdr.cli input.mp4 output_4k.mp4 `
+  --preset portrait `
+  --backend auto `
+  --encoder libx265 `
+  --x265-mode balanced `
+  --model-path models\enhancement_model_reuse_v1.pt `
+  --ai-strength 0.25 `
+  --output-scale 2.0 `
+  --scaler lanczos
+```
+
+Use an NVIDIA GPU for processing, encode with NVENC and measure the compressed video.
+
+```powershell
+python -m sdr2hdr.cli input.mp4 output_nvenc.mp4 `
+  --model-path models\enhancement_model_reuse_v1.pt `
+  --backend cuda --encoder hevc_nvenc `
+  --tone reference --input-eotf bt1886 --measure-decoded
+```
+
+Use RTX Video SDK super resolution to double the width and height.
+
+```powershell
+python -m sdr2hdr.cli input.mp4 output_rtx.mp4 `
+  --model-path models\enhancement_model_reuse_v1.pt `
+  --upscale-engine rtx-video `
+  --output-scale 2.0 `
+  --rtx-video-quality high
+```
+
+Use Intel OpenVINO super resolution for 1080p to 4K and let `AUTO` select the device.
+
+```powershell
+python -m sdr2hdr.cli input.mp4 output_intel.mp4 `
+  --model-path models\enhancement_model_reuse_v1.pt `
+  --upscale-engine intel-vino `
+  --intel-sr-model sr-1032 `
+  --intel-sr-device AUTO `
+  --target-resolution 3840x2160
+```
+
+Intel OpenVINO super resolution downloads the required Open Model Zoo files to `~/.cache/sdr2hdr/intel_models/` on first use. Set `SDR2HDR_INTEL_MODELS_DIR` to change the location.
+
+To cancel in the CLI, press `Ctrl+C` once and wait for the converter to stop. It prints the path if a partial file was saved. Use `--discard-partial-output-on-cancel` to skip the partial save.
+
+### Models
+
+- The GUI scans the `models/` folder
+- The location can be overridden with the `SDR2HDR_MODELS_DIR` environment variable
+- Only `.pt` files are shown
+- The CLI requires an explicit `--model-path`
+
+If the model list is empty, check the folder and click `Refresh`. Only load models you trust.
+
+If you use several models, include a date or version in each filename to tell them apart.
+
+### Notes
+
+- If the whole picture looks too bright, try `reference`. If shadows look noisy, compare `night` with `natural`. Detail clipped in the SDR source cannot be recovered.
+- Use `--peak-nits` in the CLI to set the target peak numerically.
+- Variable frame rate (VFR) video is converted to a constant frame rate (CFR) using the average frame rate.
+- Dithering reduces visible banding in gradients such as skies and shadows.
+- Compatible audio is copied. Some tracks are converted to AAC depending on the container. Subtitle tracks, chapters and attachments are omitted. Subtitle protection applies to text already visible in the picture.
+- ONNX files and training checkpoints cannot be used directly for conversion. The `.pt` path is required even when `--backend numpy --ai-strength 0` skips model inference.
+
+### Benchmarks
+
+Windows 11, Ryzen 9 9950X3D, GeForce RTX 5080, Python 3.13 and PyTorch 2.14.1 with CUDA 13.0. Each result is the median of five conversions following one warm-up at original size with the same model, `portrait`, `natural`, `vivid`, BT.1886 and FP32.
+
+| Input and processing | Upstream (`e88923d`) | This fork |
+| --- | ---: | ---: |
+| 1080p · CUDA / NVENC | 25.99 fps | 99.07 fps |
+| 2160p · CUDA / NVENC | 6.77 fps | 22.61 fps |
+| 360p · CPU / x265 | 9.70 fps | 31.95 fps |
+
+These tests used short clips. The 4K test stayed below 30 fps. Output files grew at the same encoder settings. Separate tests also covered RTX Video SDK and OpenVINO (CPU) super resolution. See the [measurement conditions and quality tests](docs/AUDIT.md) in Japanese.
+
+### Untested
+
+Native MPS, XPU, VideoToolbox and successful QSV encoding remain unverified. When QSV failed to initialize, the converter switched to x265. Testing did not include a calibrated HDR display or a matched HDR master.
+
+### TODO
+
+- Reduce conversion time for 4K footage.
+- Reduce shadow noise and color bleed along the edges of subtitles.
+- Check more live-action footage on a wider range of HDR displays and players.
+
+[Technical guide (Japanese)](docs/TECHNICAL.md) · [Model training](TRAINING_PLAN.md)
+
+### License
 
 This project is licensed under the MIT License.

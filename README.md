@@ -96,11 +96,12 @@ models/
 python -m sdr2hdr.gui
 ```
 
-インストール後は `sdr2hdr-gui` でも起動できます。テレビ向け SDR 動画を初めて変換する場合は、`Tone` を `reference`、`Input EOTF` を `bt1886` にすると、元の映像と明るさを比較しやすくなります。
+インストール後は `sdr2hdr-gui` でも起動できます。元の映像と明るさを比較したい場合は、`Tone` を `reference` にして試してください。
 
 - `Input` に元の動画、`Output` に新しい保存先を指定
 - `Preset` は既定で `portrait`
-- `Tone` は既定で `vivid`、`Input EOTF` は既定で `bt1886`
+- `Tone` は既定で `vivid`、`Input EOTF` は既定で `auto`（動画ごとに自動判定）
+- `Peak Nits` は空欄でプリセットの目標ピーク輝度を使用。`portrait` では 800 nits
 - `Output Size` は既定で `Source`。高解像度出力が必要な場合は `2x`、`4x`、または `Custom`
 - `Custom` では `Target Size` に `3840 x 2160` のような偶数解像度を指定
 - `Upscale Engine` は既定で `FFmpeg Scaler`。RTX Video SDK を使う場合は `RTX Video SDK`、Intel OpenVINO 超解像を使う場合は `Intel OpenVINO SR` を選択
@@ -117,10 +118,10 @@ python -m sdr2hdr.gui
 ```powershell
 python -m sdr2hdr.cli input.mp4 preview.mp4 `
   --model-path models\enhancement_model_reuse_v1.pt `
-  --tone reference --input-eotf bt1886 --max-frames 120
+  --tone reference --max-frames 120
 ```
 
-同じ設定で全編を変換するには `--max-frames 120` を外し、出力名を変更します。次は既定の設定（`vivid`、`srgb`）で全編を変換する例です。
+同じ設定で全編を変換するには `--max-frames 120` を外し、出力名を変更します。次は既定の設定（`vivid`、`auto`）で全編を変換する例です。
 
 ```powershell
 python -m sdr2hdr.cli input.mp4 output_hdr.mp4 --model-path models\enhancement_model_reuse_v1.pt
@@ -152,8 +153,11 @@ python -m sdr2hdr.cli input.mp4 --model-path models\enhancement_model_reuse_v1.p
   - `natural`（既定）は標準、`cinematic` はハイライトと細部を強調、`night` は暗部の持ち上げを抑える設定
 - `Tone`
   - `vivid`（既定）は SDR の白を目標ピークまで明るくする設定。`reference` は均一な白を 203 nits に置き、それ以上の明るさをハイライト用に確保
+- `Peak Nits`
+  - `Tone` の横に目標ピーク輝度を入力。`vivid` は 1〜10,000 nits、`reference` は 203〜10,000 nits
+  - 入力した数値はプリセットを変えても維持されます。空欄に戻すと、欄の横に表示されたプリセット値を使います。
 - `Input EOTF`
-  - 放送・テレビ向け動画は `bt1886`（GUI の既定）、sRGB の画面収録は `srgb`。`auto` は元動画のタグと画素形式から選択
+  - `auto`（既定）は元動画のタグと画素形式から判定。手動で指定する場合は、テレビ向け動画なら `bt1886`、sRGB の画面収録なら `srgb`
 - `Upscale Engine`
   - `FFmpeg Scaler`（既定）、`RTX Video SDK`、または `Intel OpenVINO SR`
   - `FFmpeg Scaler` は拡大と縮小に対応。超解像を使うには `Output Size` を `2x` などに変更。`RTX Video SDK` と `Intel OpenVINO SR` は HDR 変換前に SDR 映像を拡大
@@ -190,7 +194,7 @@ python -m sdr2hdr.cli input.mp4 --model-path models\enhancement_model_reuse_v1.p
 - `HDR Style` は **仕上がりの雰囲気** で選びます。迷ったら `natural` がおすすめです。
 - `Tone` は **明るさの基準** です。明るさの変化を強く出すなら `vivid`、白い服や雲が明るすぎると感じたら `reference` を試してください。
 
-`Input EOTF` は素材に合わせて選びます。**GUI の既定は `bt1886`、CLI の既定は `srgb`** です。両方で見た目を比較するときは同じ値にそろえてください。
+**GUI と CLI の `Input EOTF` はどちらも `auto` が既定です。** 伝達関数のタグがない場合は RGB 映像を `srgb`、一般的な YUV 映像を `bt1886` として扱います。タグが誤っている場合は手動で指定してください。
 
 GUI ではこれらの項目にマウスを乗せると説明が表示されます。
 
@@ -247,7 +251,7 @@ GUI は複数ジョブの連続実行に対応しています。
 - `--x265-mode` は `preview`、`balanced`（既定）、`final`。`--nvenc-mode` は `balanced`（既定）、`final`
 - `--ai-strength` は 0〜1。省略時はプリセットに従い、`portrait` では `0.25`
 - `--tone` は `vivid`（既定）または `reference`。`--peak-nits` で目標ピークを変更可能
-- `--input-eotf` は `srgb`（CLI の既定）、`bt1886`、`auto`、`linear`、`gamma22`、`gamma28`
+- `--input-eotf` は `auto`（既定）、`srgb`、`bt1886`、`linear`、`gamma22`、`gamma28`
 - `--max-frames 120` は先頭から最大 120 フレームを出力。`--measure-decoded` は圧縮後の明るさ情報を測定
 - `--upscale-engine` は `ffmpeg`（既定）、`rtx-video`、または `intel-vino`
 - `--output-scale` は出力の拡大・縮小倍率（既定 `1.0`、最大 `4.0`）。`2.0` で 1080p から 4K へ拡大
@@ -319,7 +323,7 @@ CLI で中止するときは `Ctrl+C` を 1 回押し、中止処理が終わる
 ### Notes
 
 - 画面全体が明るすぎる場合は `reference` を試し、暗部のノイズが目立つ場合は `HDR Style` を `night` に変更して比較してください。SDR で白飛びした模様は復元できません。
-- 明るさの上限を数値で指定したい場合は、CLI の `--peak-nits` を使います。
+- 目標ピークを 1,000 nits にするには、GUI の `Peak Nits` に `1000` と入力するか、CLI で `--peak-nits 1000` を指定します。
 - 可変フレームレート（VFR）の動画は、平均フレームレートに合わせた固定フレームレート（CFR）に変換します。
 - 空や暗部のグラデーションに段差が出にくいよう、ディザリングを適用します。
 - 音声は可能な限りコピーし、保存形式に応じて一部を AAC に変換します。字幕トラック、チャプター、添付ファイルは引き継ぎません。字幕の保護は映像に焼き込まれた文字が対象です。
@@ -440,11 +444,12 @@ models/
 python -m sdr2hdr.gui
 ```
 
-You can also launch the installed `sdr2hdr-gui` command. For TV footage, try `reference` with `bt1886` to make it easier to compare brightness with the source.
+You can also launch the installed `sdr2hdr-gui` command. Try `reference` to compare brightness with the source.
 
 - Set `Input` and choose a new path for `Output`
 - `Preset` defaults to `portrait`
-- `Tone` defaults to `vivid` and `Input EOTF` defaults to `bt1886`
+- `Tone` defaults to `vivid` and `Input EOTF` defaults to `auto` for each video
+- Leave `Peak Nits` blank to use the preset's target peak, 800 nits for `portrait`
 - `Output Size` defaults to `Source`. Choose `2x`, `4x` or `Custom` to resize the output
 - `Custom` uses `Target Size`, such as `3840 x 2160`, and requires even dimensions
 - `Upscale Engine` defaults to `FFmpeg Scaler`. Select `RTX Video SDK` or `Intel OpenVINO SR` for super resolution
@@ -461,10 +466,10 @@ Replace `input.mp4` with your file. Quote paths that contain spaces, such as `"C
 ```powershell
 python -m sdr2hdr.cli input.mp4 preview.mp4 `
   --model-path models\enhancement_model_reuse_v1.pt `
-  --tone reference --input-eotf bt1886 --max-frames 120
+  --tone reference --max-frames 120
 ```
 
-To convert the entire file with these settings, remove `--max-frames 120` and choose another output name. The following command uses the default settings (`vivid` and `srgb`) for the whole file.
+To convert the entire file with these settings, remove `--max-frames 120` and choose another output name. The following command uses the default settings (`vivid` and `auto`) for the whole file.
 
 ```powershell
 python -m sdr2hdr.cli input.mp4 output_hdr.mp4 --model-path models\enhancement_model_reuse_v1.pt
@@ -496,8 +501,11 @@ To evaluate this fork, convert a short clip and play it on an HDR10 display with
   - Start with `natural` (default). Use `cinematic` to emphasize highlights and detail or `night` to limit shadow lift
 - `Tone`
   - `vivid` (default) maps SDR white to the target peak. `reference` places flat white at 203 nits and leaves room for highlights
+- `Peak Nits`
+  - Enter the target peak beside `Tone`. Use 1–10,000 nits for `vivid` or 203–10,000 nits for `reference`.
+  - Changing presets keeps your override. Clear the field to use the preset value shown beside it.
 - `Input EOTF`
-  - Use `bt1886` (GUI default) for TV footage and `srgb` for sRGB screen recordings. `auto` reads the source tags and pixel format
+  - `auto` (default) reads the source tags and pixel format. To override it, choose `bt1886` for TV footage or `srgb` for sRGB screen recordings.
 - `Upscale Engine`
   - `FFmpeg Scaler` (default), `RTX Video SDK`, or `Intel OpenVINO SR`
   - Use `FFmpeg Scaler` to enlarge or reduce the image. For super resolution, choose a larger `Output Size` such as `2x`. RTX Video SDK and Intel OpenVINO SR enlarge SDR frames before HDR conversion
@@ -534,7 +542,7 @@ All three affect the picture, but they answer different questions.
 - Choose `HDR Style` for **the look you want**. Try `natural` if unsure.
 - Choose `Tone` for **brightness**. Use `vivid` for a stronger effect or try `reference` if white clothes or clouds look too bright.
 
-Choose `Input EOTF` to match the source. **The GUI defaults to `bt1886` and the CLI to `srgb`.** Set the same value in both when comparing results.
+**The GUI and CLI both default to `auto` for `Input EOTF`.** Without a transfer tag, RGB video uses `srgb` and typical YUV video uses `bt1886`. If the tags are incorrect, select the transfer function manually.
 
 Hover over these controls in the GUI to see tips.
 
@@ -591,7 +599,7 @@ Run `python -m sdr2hdr.cli --help` for all options. The installed `sdr2hdr` comm
 - `--x265-mode` supports `preview`, `balanced` (default) and `final`. `--nvenc-mode` supports `balanced` (default) and `final`
 - `--ai-strength` ranges from 0 to 1. The default comes from the preset and is `0.25` for `portrait`
 - `--tone` is `vivid` (default) or `reference`. Use `--peak-nits` to change the target peak
-- `--input-eotf` supports `srgb` (CLI default), `bt1886`, `auto`, `linear`, `gamma22` and `gamma28`
+- `--input-eotf` supports `auto` (default), `srgb`, `bt1886`, `linear`, `gamma22` and `gamma28`
 - `--max-frames 120` limits the output to the first 120 frames. `--measure-decoded` measures light levels after compression
 - `--upscale-engine` is `ffmpeg` (default), `rtx-video`, or `intel-vino`
 - `--output-scale` sets the output size multiplier (default `1.0`, maximum `4.0`). Use `2.0` for 1080p to 4K
@@ -663,7 +671,7 @@ If you use several models, include a date or version in each filename to tell th
 ### Notes
 
 - If the whole picture looks too bright, try `reference`. If shadows look noisy, compare `night` with `natural`. Detail clipped in the SDR source cannot be recovered.
-- Use `--peak-nits` in the CLI to set the target peak numerically.
+- To target 1,000 nits, enter `1000` in the GUI's `Peak Nits` field or pass `--peak-nits 1000` in the CLI.
 - Variable frame rate (VFR) video is converted to a constant frame rate (CFR) using the average frame rate.
 - Dithering reduces visible banding in gradients such as skies and shadows.
 - Compatible audio is copied. Some tracks are converted to AAC depending on the container. Subtitle tracks, chapters and attachments are omitted. Subtitle protection applies to text already visible in the picture.

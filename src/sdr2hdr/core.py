@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import platform
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import cv2
@@ -9,10 +9,12 @@ import numpy as np
 
 from sdr2hdr.ai import BaseEnhancer, HeuristicEnhancer, TorchMapEnhancer, heuristic_maps, heuristic_maps_torch
 from sdr2hdr.color import (
+    DEFAULT_INPUT_EOTF,
+    INPUT_EOTF_OPTIONS,
     POWER_EOTFS,
-    SDR_EOTFS,
     decode_bgr,
     fit_rec2020,
+    infer_sdr_eotf,
     linear_to_pq,
     rgb_matrix,
     yuv420p10_planes,
@@ -106,13 +108,13 @@ class ProcessorConfig:
     temporal_stability_strength: float = 0.72
     shadow_lift_limit: float = 0.55
     diffuse_white_nits: float | None = None
-    input_eotf: str = "srgb"
+    input_eotf: str = DEFAULT_INPUT_EOTF
     dither_strength: float = 1.0
     input_primaries: str = "bt709"
     output_yuv420: bool = False
 
     def validate(self) -> None:
-        if self.input_eotf not in SDR_EOTFS:
+        if self.input_eotf not in INPUT_EOTF_OPTIONS:
             raise ValueError(f"Unsupported input EOTF: {self.input_eotf}")
         if not 0 < self.peak_nits <= 10000:
             raise ValueError("Peak luminance must be in (0, 10000] cd/m²")
@@ -258,6 +260,9 @@ class PendingFrame:
 class SDRToHDRProcessor:
     def __init__(self, config: ProcessorConfig, enhancer: BaseEnhancer | None = None) -> None:
         config.validate()
+        if config.input_eotf == "auto":
+            # File conversion resolves the stream tags first. Direct RGB/BGR frames have no tags.
+            config = replace(config, input_eotf=infer_sdr_eotf(None, rgb=True))
         self.config = config
         self._to_2020 = rgb_matrix(config.input_primaries, "bt2020")
         self._fit_gamut = bool(self._to_2020.min() < -1e-7)

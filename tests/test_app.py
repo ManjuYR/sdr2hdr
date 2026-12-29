@@ -114,7 +114,7 @@ class AppTests(unittest.TestCase):
             reference_config, _, _ = build_request_config(reference)
             self.assertIsNone(vivid_config.diffuse_white_nits)
             self.assertEqual(reference_config.diffuse_white_nits, 203.0)
-            self.assertEqual(vivid_config.input_eotf, "srgb")
+            self.assertEqual(vivid_config.input_eotf, "auto")
             self.assertEqual(reference_config.input_eotf, "bt1886")
 
     def test_resolve_output_dimensions_scales_to_even_size(self) -> None:

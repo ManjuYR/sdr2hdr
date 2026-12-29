@@ -12,6 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from sdr2hdr.app import (
+    DEFAULT_INPUT_EOTF,
     HDR_STYLE_DEFAULTS,
     INPUT_EOTF_OPTIONS,
     INTEL_SR_DEVICE_OPTIONS,
@@ -216,7 +217,8 @@ CONTROL_TOOLTIPS = {
     "preset": "Content profile: sets peak nits, protection strength, and processing scale.\n'portrait' is tuned for footage of people.",
     "hdr_style": "Highlight/shadow character of the result:\nnatural (balanced), cinematic (stronger highlights), night (restrained shadows).",
     "tone": "Vivid maps white to the selected peak. Reference places diffuse white at 203 nits and reserves headroom for small highlights.",
-    "input_eotf": "Use bt1886 for TV or srgb for computer graphics. Auto uses source tags and pixel format.",
+    "peak_nits": "Leave blank to use the preset. Enter 1–10000 nits for vivid or 203–10000 for reference.",
+    "input_eotf": "Auto uses each video's tags and pixel format. Choose a specific value to override detection.",
     "upscale_engine": "High-resolution engine.\nFFmpeg scales after HDR conversion.\nRTX Video SDK or Intel OpenVINO SR run super resolution before HDR conversion.",
     "output_scale": "Output resolution scaling.\nSource keeps the original size. 2x turns 1080p into 4K. Custom uses Target Size.",
     "target_size": "Exact output resolution for Custom output size.\nUse even dimensions for HEVC, for example 3840 x 2160.",
@@ -291,12 +293,9 @@ class SDR2HDRGUI:
         self.output_var = tk.StringVar()
         self.preset_var = tk.StringVar(value="portrait")
         self.hdr_style_var = tk.StringVar(value="natural")
-        # Tone defaults to vivid: the HDR effect is immediately visible, which
-        # matters more here than strict BT.2408 anchoring. "reference" stays
-        # selectable for standards-compliant brightness. BT.1886 remains the
-        # decode default since inputs are typically video sources.
         self.tone_var = tk.StringVar(value="vivid")
-        self.input_eotf_var = tk.StringVar(value="bt1886")
+        self.peak_nits_var = tk.StringVar()
+        self.input_eotf_var = tk.StringVar(value=DEFAULT_INPUT_EOTF)
         self.upscale_engine_var = tk.StringVar(value=UPSCALE_ENGINE_LABELS["ffmpeg"])
         self.output_scale_var = tk.StringVar(value="Source")
         self.target_width_var = tk.StringVar(value="3840")
@@ -360,7 +359,19 @@ class SDR2HDRGUI:
 
         self.preset_combo = self._add_combo_row(form, 2, "Preset", self.preset_var, list(PRESETS))
         self.hdr_style_combo = self._add_combo_row(form, 3, "HDR Style", self.hdr_style_var, list(HDR_STYLE_DEFAULTS))
-        self.tone_combo = self._add_combo_row(form, 4, "Tone", self.tone_var, list(TONE_DIFFUSE_WHITE))
+        ttk.Label(form, text="Tone").grid(row=4, column=0, sticky="w", pady=6, padx=(0, 12))
+        tone_row = ttk.Frame(form)
+        tone_row.grid(row=4, column=1, columnspan=2, sticky="ew", pady=4)
+        tone_row.columnconfigure(0, weight=1)
+        self.tone_combo = ttk.Combobox(
+            tone_row, textvariable=self.tone_var, values=list(TONE_DIFFUSE_WHITE), state="readonly", width=11,
+        )
+        self.tone_combo.grid(row=0, column=0, sticky="ew")
+        ttk.Label(tone_row, text="Peak Nits").grid(row=0, column=1, padx=(12, 6))
+        self.peak_nits_entry = ttk.Entry(tone_row, textvariable=self.peak_nits_var, width=8)
+        self.peak_nits_entry.grid(row=0, column=2)
+        self.peak_nits_hint = ttk.Label(tone_row)
+        self.peak_nits_hint.grid(row=0, column=3, padx=(8, 0))
         self.input_eotf_combo = self._add_combo_row(form, 5, "Input EOTF", self.input_eotf_var, list(INPUT_EOTF_OPTIONS))
         self.upscale_engine_combo = self._add_combo_row(
             form,
@@ -409,6 +420,7 @@ class SDR2HDRGUI:
         Tooltip(self.preset_combo, CONTROL_TOOLTIPS["preset"])
         Tooltip(self.hdr_style_combo, CONTROL_TOOLTIPS["hdr_style"])
         Tooltip(self.tone_combo, CONTROL_TOOLTIPS["tone"])
+        Tooltip(self.peak_nits_entry, CONTROL_TOOLTIPS["peak_nits"])
         Tooltip(self.input_eotf_combo, CONTROL_TOOLTIPS["input_eotf"])
         Tooltip(self.upscale_engine_combo, CONTROL_TOOLTIPS["upscale_engine"])
         Tooltip(self.output_scale_combo, CONTROL_TOOLTIPS["output_scale"])
@@ -522,7 +534,7 @@ class SDR2HDRGUI:
         self.model_name_var.trace_add("write", self._sync_selected_model)
         self.model_path_var.trace_add("write", self._sync_model_controls)
         self._sync_encoder_ui()
-        self._sync_ai_strength_label()
+        self._sync_preset()
         self._refresh_model_choices()
         self._sync_selected_model()
         self._sync_model_controls()
@@ -573,6 +585,7 @@ class SDR2HDRGUI:
 
     def _sync_preset(self, *_: object) -> None:
         name = self.preset_var.get()
+        self.peak_nits_hint.configure(text=f"Blank uses {PRESETS[name].peak_nits:g}")
         self.ai_strength_var.set(0.25 if name == "portrait" else PRESETS[name].ai_strength)
         self._sync_ai_strength_label()
         self._sync_mode_hint()
@@ -765,12 +778,18 @@ class SDR2HDRGUI:
 
     def _build_request(self) -> ConversionRequest:
         target_width, target_height = self._selected_target_resolution()
+        peak_text = self.peak_nits_var.get().strip()
+        try:
+            peak_nits = float(peak_text) if peak_text else None
+        except ValueError as exc:
+            raise ValueError("Enter a number for Peak Nits or leave it blank to use the preset.") from exc
         return ConversionRequest(
             input_path=self.input_var.get().strip(),
             output_path=self.output_var.get().strip(),
             preset=self.preset_var.get(),
             hdr_style=self.hdr_style_var.get(),
             tone=self.tone_var.get(),
+            peak_nits=peak_nits,
             input_eotf=self.input_eotf_var.get(),
             encoder=self._selected_encoder(),
             nvenc_mode=self.nvenc_mode_var.get() if self._selected_encoder() == "hevc_nvenc" else "balanced",
@@ -990,6 +1009,7 @@ class SDR2HDRGUI:
         self.preset_combo.configure(state=combo_state)
         self.hdr_style_combo.configure(state=combo_state)
         self.tone_combo.configure(state=combo_state)
+        self.peak_nits_entry.configure(state=field_state)
         self.input_eotf_combo.configure(state=combo_state)
         self.upscale_engine_combo.configure(state=combo_state)
         self.output_scale_combo.configure(state=combo_state)

@@ -78,6 +78,7 @@ class GuiTests(unittest.TestCase):
         app.preset_var = SimpleNamespace(get=lambda: "portrait")
         app.hdr_style_var = SimpleNamespace(get=lambda: "natural")
         app.tone_var = SimpleNamespace(get=lambda: "reference")
+        app.peak_nits_var = SimpleNamespace(get=lambda: " 1200.5 ")
         app.input_eotf_var = SimpleNamespace(get=lambda: "bt1886")
         app.model_path_var = SimpleNamespace(get=lambda: "models\\model.pt")
         app.ai_strength_var = SimpleNamespace(get=lambda: 0.25)
@@ -98,6 +99,7 @@ class GuiTests(unittest.TestCase):
 
         self.assertEqual(request.hdr_style, "natural")
         self.assertEqual(request.tone, "reference")
+        self.assertEqual(request.peak_nits, 1200.5)
         self.assertEqual(request.input_eotf, "bt1886")
         self.assertEqual(request.output_scale, 2.0)
         self.assertIsNone(request.target_width)
@@ -112,6 +114,7 @@ class GuiTests(unittest.TestCase):
         app.preset_var = SimpleNamespace(get=lambda: "portrait")
         app.hdr_style_var = SimpleNamespace(get=lambda: "natural")
         app.tone_var = SimpleNamespace(get=lambda: "vivid")
+        app.peak_nits_var = SimpleNamespace(get=lambda: " ")
         app.input_eotf_var = SimpleNamespace(get=lambda: "bt1886")
         app.model_path_var = SimpleNamespace(get=lambda: "models\\model.pt")
         app.ai_strength_var = SimpleNamespace(get=lambda: 0.25)
@@ -131,6 +134,7 @@ class GuiTests(unittest.TestCase):
         request = SDR2HDRGUI._build_request(app)
 
         self.assertEqual(request.output_scale, 1.0)
+        self.assertIsNone(request.peak_nits)
         self.assertEqual(request.upscale_engine, "rtx-video")
         self.assertEqual(request.target_width, 3840)
         self.assertEqual(request.target_height, 2160)

@@ -63,6 +63,16 @@ def test_tagged_eotfs_match_on_numpy_and_torch(tag, power):
     np.testing.assert_allclose(p._torch_decode_to_linear(p._tensor_from_bgr(bgr)).numpy(), expected, atol=1e-7)
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch-cpu"])
+def test_untagged_frame_default_matches_srgb_without_changing_the_config(backend):
+    frame = np.full((48, 64, 3), [80, 128, 170], dtype=np.uint8)
+    config = ProcessorConfig(backend=backend, dither_strength=0)
+    auto = SDRToHDRProcessor(config)
+    srgb = SDRToHDRProcessor(ProcessorConfig(backend=backend, dither_strength=0, input_eotf="srgb"))
+    assert config.input_eotf == "auto"
+    np.testing.assert_array_equal(auto.process_frame(frame), srgb.process_frame(frame))
+
+
 def test_auto_transfer_avoids_guessing_a_camera_log_curve():
     assert infer_sdr_eotf("iec61966-2-1", False) == "srgb"
     assert infer_sdr_eotf("unspecified", True) == "srgb"

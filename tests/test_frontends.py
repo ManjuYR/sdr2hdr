@@ -24,14 +24,14 @@ def test_cli_presets_and_graceful_interrupt(monkeypatch, capsys):
         assert request.nvenc_mode == "final"
         assert request.max_frames == 9
         assert request.peak_nits == 1200
-        assert request.input_eotf == "auto"
+        assert request.input_eotf == "srgb"
         callback = signal.getsignal(signal.SIGINT)
         callback(signal.SIGINT, None)
         assert token.cancel_requested
         return ConversionResult("saved.partial.mp4", 3, 9, cancelled=True, partial_saved=True)
 
     monkeypatch.setattr(cli, "run_conversion", run)
-    assert cli.main(["input.mp4", "--model-path", "m.pt", "--preset", "high", "--input-eotf", "auto",
+    assert cli.main(["input.mp4", "--model-path", "m.pt", "--preset", "high", "--input-eotf", "srgb",
                      "--encoder", "hevc_nvenc", "--nvenc-mode", "final",
                      "--inference-precision", "fp16", "--peak-nits", "1200", "--max-frames", "9"]) == 130
     assert "saved.partial.mp4" in capsys.readouterr().out
@@ -138,7 +138,7 @@ def test_late_progress_does_not_resume_queue_or_report_missing_partial(partial):
     assert app.last_output_path == ("safe.partial.mp4" if partial else None)
 
 
-def test_real_tk_widgets_and_shared_batch_settings(monkeypatch):
+def _hidden_root():
     try:
         root = tkinter.Tk()
     except tkinter.TclError as exc:
@@ -146,14 +146,56 @@ def test_real_tk_widgets_and_shared_batch_settings(monkeypatch):
             pytest.skip("Tk display unavailable")
         raise
     root.withdraw()
+    return root
+
+
+def test_gui_peak_validation_before_queueing(tmp_path, monkeypatch):
+    root = _hidden_root()
+    try:
+        app = gui.SDR2HDRGUI(root)
+        src, model = tmp_path / "input.mp4", tmp_path / "model.pt"
+        src.touch()
+        model.touch()
+        app.input_var.set(str(src))
+        app.model_path_var.set(str(model))
+        error = Mock()
+        monkeypatch.setattr(gui.messagebox, "showerror", error)
+        for tone, minimum in (("vivid", 1), ("reference", 203)):
+            app.tone_var.set(tone)
+            for value in ("invalid", "nan", "inf", str(minimum - 0.1), "10000.1"):
+                app.peak_nits_var.set(value)
+                app._enqueue_current()
+                error.assert_called_once()
+                assert "Peak" in error.call_args.args[1]
+                assert not app.queue_jobs
+                error.reset_mock()
+            for value in (minimum, 10000):
+                app.peak_nits_var.set(str(value))
+                app._validate_request(app._build_request())
+        app._enqueue_current()
+        app.peak_nits_var.set("")
+        assert app.queue_jobs[0].request.peak_nits == 10000
+        assert app._build_request().peak_nits is None
+    finally:
+        root.destroy()
+
+
+def test_real_tk_widgets_and_shared_batch_settings(monkeypatch):
+    root = _hidden_root()
     try:
         errors = []
         root.report_callback_exception = lambda *e: errors.append(e)
         app = gui.SDR2HDRGUI(root)
+        assert app.input_eotf_combo.get() == "auto"
+        assert app.peak_nits_entry.get() == ""
+        assert "800" in app.peak_nits_hint.cget("text")
+        assert build_request_config(app._build_request())[0].peak_nits == 800
         app.input_var.set("clip.webm")
         assert app.output_var.get() == "clip_hdr.mkv"
         app.preset_var.set("high")
-        app.input_eotf_var.set("auto")
+        assert "1000" in app.peak_nits_hint.cget("text")
+        assert build_request_config(app._build_request())[0].peak_nits == 1000
+        app.peak_nits_entry.insert(0, "1200.5")
         app.intel_sr_device_var.set("CPU")
         app.intel_sr_model_var.set("sr-1033")
         app.upscale_engine_var.set(gui.UPSCALE_ENGINE_LABELS["intel-vino"])
@@ -165,19 +207,29 @@ def test_real_tk_widgets_and_shared_batch_settings(monkeypatch):
             assert "90 Mbps" in app.mode_hint_var.get()
         app.encoder_var.set(app.encoder_options["libx265"])
         expected = app._build_request()
+        assert expected.input_eotf == "auto" and expected.peak_nits == 1200.5
+        assert build_request_config(expected)[0].peak_nits == 1200.5
         assert expected.x265_mode == "balanced" and expected.nvenc_mode == "balanced"
         assert expected.ai_strength == 0.42 and expected.intel_sr_model == "sr-1033"
         assert expected.intel_sr_device == "CPU" and expected.output_scale == 2
         assert app.scaler_combo.instate(["disabled"])
         assert app.intel_model_combo.instate(["readonly", "!disabled"])
         app._set_state(gui.AppState.RUNNING)
+        assert app.peak_nits_entry.instate(["disabled"])
         assert app.intel_model_combo.instate(["disabled"]) and app.x265_combo.instate(["disabled"])
         assert all(button.instate(["disabled"]) for button in app._file_buttons)
+        app._set_state(gui.AppState.CANCELLING)
+        assert app.peak_nits_entry.instate(["disabled"])
         app._set_state(gui.AppState.IDLE)
+        assert app.peak_nits_entry.instate(["!disabled"])
         monkeypatch.setattr(gui.filedialog, "askopenfilenames", lambda **kw: ["clip.webm", "b.mov"])
         batch = []
         app._enqueue_requests = batch.extend
         app._enqueue_files()
+        app.preset_var.set("poc")
+        assert app.peak_nits_entry.get() == "1200.5"
+        app.peak_nits_entry.delete(0, "end")
+        assert build_request_config(app._build_request())[0].peak_nits == 600
         assert batch == [expected, replace(expected, input_path="b.mov", output_path="b_hdr.mov")]
         assert not errors
     finally:

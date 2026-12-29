@@ -52,7 +52,7 @@ request = ConversionRequest(
     input_path="input.mp4",
     output_path=str(target),
     model_path="models/enhancement_model_reuse_v1.pt",
-    input_eotf="bt1886",
+    input_eotf="auto",
     tone="reference",
     backend="numpy",
     encoder="libx265",
@@ -71,7 +71,8 @@ if not result.cancelled or result.partial_saved:
 
 | 設定 | CLI | GUI | Python APIの初期値 |
 | --- | --- | --- | --- |
-| 入力の伝達関数 | `srgb` | `bt1886` | `srgb` |
+| 入力の伝達関数 | `auto` | `auto` | `auto` |
+| 目標ピーク輝度 | `--peak-nits` 省略時はプリセット値 | `Peak Nits` が空欄ならプリセット値 | `peak_nits=None` でプリセット値 |
 | プリセット、スタイル、トーン | `portrait / natural / vivid` | 同左 | 同左 |
 | エンコーダー | `libx265` | WindowsはNVENC、macOSはVideoToolbox、ほかはx265 | `libx265` |
 | ハードウェアエンコーダー失敗時のx265再試行 | 有効、オプションで無効化 | 有効 | `fallback_to_x265_on_hardware_error=False` |
@@ -98,11 +99,12 @@ CLIの終了コードは成功が `0`、変換失敗が `1`、引数解析のエ
 - 添付画像とサムネイルを除いて先頭の映像を選びます。90度単位の回転を扱い、縦横が入れ替わる場合はサンプルアスペクト比（SAR）も反転します。PQ・HLGのタグを持つ入力は変換前に拒否します。
 - RGBに戻す処理と、線形光に戻す処理は分けます。Y′CbCr行列はタグを優先し、不明なら原色と寸法から推定します。通常の未指定YUVはリミテッドレンジ、JPEG系やフルレンジ指定はフルレンジとして扱います。リミテッドRGBは各成分を一度だけ展開します。
 - `supports_planar` は回転なし、プログレッシブ、偶数寸法、対応行列・色差位置の4:2:0を選びます。8ビットの `yuv420p` と `yuvj420p`、10・12・16ビットのリトルエンディアンを扱います。色差の位置に合わせて補間します。インターレース等はFFmpeg側に回し、必要なら `bwdif` を使います。
-- `--input-eotf auto` はタグのないRGBをsRGB、一般的なテレビ向け信号を黒レベル0のBT.1886（指数2.4）として扱います。`linear`、`gamma22`、`gamma28` も選択できます。未対応のLog信号などでは自動判定に失敗します。推定が妥当かを入力側で確認し、誤タグを評価結果に持ち込まないようにします。
+- `input_eotf` の既定値はすべての入口で `auto` です。キュー登録時は `auto` を保持し、各ファイルのプローブ後に [`infer_sdr_eotf`](../src/sdr2hdr/color.py) で伝達関数を決めます。タグのないRGBはsRGB、一般的なYUVやBT.709指定の映像は黒レベル0のBT.1886（指数2.4）になります。`SDRToHDRProcessor` にRGB/BGRフレームを直接渡す場合は、タグのないRGBと同じ扱いです。
+- `srgb`、`bt1886`、`linear`、`gamma22`、`gamma28` の明示指定を優先します。未対応のLog信号などは自動判定に失敗します。0.2.0の既定の見え方を再現する場合はGUIでは `bt1886`、CLIと `ConversionRequest` では `srgb` を明示します。
 
 ### 画質を決める設定
 
-[`build_request_config`](../src/sdr2hdr/app.py) はプリセットをコピーし、指定値を反映してからHDRスタイルの係数を掛けます。次は有効なモデルを指定し、強さを上書きしない場合の値です。
+[`build_request_config`](../src/sdr2hdr/app.py) はプリセットをコピーし、指定値を反映してからHDRスタイルの係数を掛けます。GUIの `Peak Nits` は空欄なら `None`、入力時は数値としてキューに保存します。プリセット変更時も手入力値を維持し、`validate_request` でCLIと同じ輝度範囲を検証します。次は有効なモデルを指定し、ピーク輝度と強さを上書きしない場合の値です。
 
 | `--preset` | 目標ピーク cd/m² | AI Strength | 解析倍率 |
 | --- | ---: | ---: | ---: |
@@ -221,6 +223,8 @@ sdr2hdr-frames output_hdr.mp4 build/frames --times 1,2 --hdr-preview
 sdr2hdr-compare input.mp4 output_hdr.mp4 build/compare --count 4 --metrics-json build/compare/metrics.json
 python scripts/benchmark.py input.mp4 build/cpu.mp4 --backend numpy --encoder libx265 --frames 120 --warmup 1 --runs 5
 ```
+
+`benchmark.py` の `--input-eotf` は読み込んだ `ConversionRequest` の既定値（現行版では `auto`）を使います。[監査時の測定](AUDIT.md) を再現する場合は、比較する両方の版で `--input-eotf bt1886` を明示します。
 
 [`review.py`](../src/sdr2hdr/review.py) の `--hdr-preview` は固定露出のSDR確認用です。`--hdr-tiff` は16ビットPQ RGB、`--hdr-exr` は線形BT.2020（1.0が1,000 cd/m²）を書き出します。3種類の指定は排他的です。
 

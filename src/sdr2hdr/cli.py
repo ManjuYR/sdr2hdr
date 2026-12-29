@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from .app import (
+    DEFAULT_INPUT_EOTF,
     HDR_STYLE_DEFAULTS,
     INPUT_EOTF_OPTIONS,
     INTEL_SR_DEVICE_OPTIONS,
@@ -61,8 +62,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--input-eotf",
         choices=sorted(INPUT_EOTF_OPTIONS),
-        default="srgb",
-        help="SDR decoding (default srgb). Select bt1886 for TV, or auto to use tags and pixel format.",
+        default=DEFAULT_INPUT_EOTF,
+        help="SDR decoding (default %(default)s). Auto uses source tags and pixel format.",
     )
     parser.add_argument("--device", default="auto")
     parser.add_argument("--model-path", required=True, help="Path to a trusted TorchScript .pt enhancement model")

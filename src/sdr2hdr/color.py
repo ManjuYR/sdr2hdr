@@ -40,6 +40,8 @@ REC2020_TO_REC709 = rgb_matrix("bt2020", "bt709")
 
 POWER_EOTFS = {"gamma22": 2.2, "gamma28": 2.8}
 SDR_EOTFS = ("srgb", "bt1886", "linear", *POWER_EOTFS)
+DEFAULT_INPUT_EOTF = "auto"
+INPUT_EOTF_OPTIONS = (DEFAULT_INPUT_EOTF, *SDR_EOTFS)
 
 
 def fit_rec2020(rgb):

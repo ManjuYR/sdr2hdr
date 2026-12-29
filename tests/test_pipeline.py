@@ -58,7 +58,7 @@ def _times(probe, index, key="pts_time"):
 
 def _request(path, dest, **kwargs):
     request = ConversionRequest(str(path), str(dest), model_path=str(MODEL), backend="numpy",
-                                ai_strength=0, x265_preset="veryfast", input_eotf="auto", tone="reference")
+                                ai_strength=0, x265_preset="veryfast", tone="reference")
     return replace(request, **kwargs)
 
 
@@ -70,6 +70,19 @@ def video(tmp_path):
         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
         "-c:v", "libx264", "-c:a", "aac", path)
     return path
+
+
+@ffmpeg
+def test_default_transfer_uses_video_tag_and_respects_override(video, tmp_path):
+    request = _request(video, tmp_path / "auto.mp4", peak_nits=1200.5, max_frames=2)
+    assert request.input_eotf == "auto"
+    manual = replace(request, input_eotf="srgb", output_path=str(tmp_path / "manual.mp4"))
+    for job, expected in ((request, "bt1886"), (manual, "srgb")):
+        messages = []
+        run_conversion(job, ConversionCallbacks(on_status=messages.append))
+        assert any(m.startswith("SDR input:") and expected in m for m in messages)
+        assert video_io.has_expected_hdr_metadata(job.output_path, peak_nits=1200.5)
+    assert request.input_eotf == "auto"
 
 
 @ffmpeg

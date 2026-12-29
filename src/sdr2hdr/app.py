@@ -16,7 +16,7 @@ from typing import Callable
 
 from sdr2hdr._planar import Planar420, supports_planar
 from sdr2hdr.ai import HeuristicEnhancer, TorchMapEnhancer
-from sdr2hdr.color import SDR_EOTFS, infer_sdr_eotf
+from sdr2hdr.color import DEFAULT_INPUT_EOTF, INPUT_EOTF_OPTIONS, infer_sdr_eotf
 from sdr2hdr.core import PendingFrame, ProcessorConfig, SDRToHDRProcessor
 from sdr2hdr.files import FileState, file_state, paths_overlap, publish_file, publish_new
 from sdr2hdr.hdr10 import measure_decoded_light_levels, mux_hdr10
@@ -118,7 +118,6 @@ TONE_DIFFUSE_WHITE = {
     "reference": 203.0,
 }
 
-INPUT_EOTF_OPTIONS = ("auto", *SDR_EOTFS)
 SCALER_OPTIONS = ("lanczos", "bicubic", "bilinear")
 UPSCALE_ENGINE_OPTIONS = ("ffmpeg", "rtx-video", "intel-vino")
 
@@ -141,7 +140,7 @@ class ConversionRequest:
     backend: str = "auto"
     hdr_style: str = "natural"
     tone: str = "vivid"
-    input_eotf: str = "srgb"
+    input_eotf: str = DEFAULT_INPUT_EOTF
     upscale_engine: str = "ffmpeg"
     output_scale: float = 1.0
     target_width: int | None = None

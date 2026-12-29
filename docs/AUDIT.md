@@ -171,7 +171,8 @@ Windows 11 上で実施した。CPU の 3 環境は開発ワークフロー自�
 
 ## 使うときの判断
 
-- テレビ向け SDR の階調と色を保つ出発点は `--tone reference --input-eotf bt1886`。拡散白を 203 cd/m² に置く。素材が sRGB なら `--input-eotf srgb` を選ぶ。GUI と CLI の入力既定値は従来通り異なる。
+- テレビ向け SDR の階調と色を保つ出発点は `--tone reference --input-eotf bt1886`。拡散白を 203 cd/m² に置く。素材が sRGB なら `--input-eotf srgb` を選ぶ。
+- 監査時点の入力の既定値は GUI が `bt1886`、CLI が `srgb` だった。現在はどちらも `auto` で、動画ごとに判定する。監査の測定条件を再現するには伝達関数を明示する。
 - `vivid` は白が選択ピークに達する明るい演出。白い画面が続く素材では MaxFALL も高くなり得る。輝度が高いほど忠実という評価は行っていない。
 - 出力ファイルの再生時に近い MaxCLL / MaxFALL を格納するには `--measure-decoded` を指定する。既定は符号化前の線形 RGB で計測する。色差補間や圧縮で生まれるピーク値は再生経路にも依存する。
 - NVENC の既定の品質は維持した。細い線が激しく動く区間で圧縮誤差が大きい場合は `--nvenc-mode final` を試す。容量と再生機器の High tier 対応を確認する。
@@ -534,10 +535,10 @@ python scripts/check_signal.py "$dir/ref.mp4" --white 203
 git archive --format=zip -o "$dir/base.zip" e88923d7e777b402db3fb3b188c803f57ddf747f
 Expand-Archive -LiteralPath "$dir/base.zip" -DestinationPath "$dir/base"
 $env:PYTHONPATH = "$dir/base/src"
-python scripts/benchmark.py "$dir/hd.mp4" "$dir/before.mp4"
+python scripts/benchmark.py "$dir/hd.mp4" "$dir/before.mp4" --input-eotf bt1886
 $env:PYTHONPATH = "$PWD/src"
-python scripts/benchmark.py "$dir/hd.mp4" "$dir/after.mp4"
-python scripts/benchmark.py "$dir/hd.mp4" "$dir/profile.mp4" --profile
+python scripts/benchmark.py "$dir/hd.mp4" "$dir/after.mp4" --input-eotf bt1886
+python scripts/benchmark.py "$dir/hd.mp4" "$dir/profile.mp4" --input-eotf bt1886 --profile
 python -m pytest -q
 ```
 

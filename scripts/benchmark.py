@@ -194,6 +194,9 @@ def main():
     p.add_argument("--model", default="models/enhancement_model_reuse_v1.pt")
     p.add_argument("--preset", default="portrait")
     p.add_argument("--tone", default="vivid")
+    # This script can also import earlier revisions of the conversion API.
+    p.add_argument("--input-eotf", choices=app.INPUT_EOTF_OPTIONS, default=app.ConversionRequest.input_eotf,
+                   help="SDR decoding (default %(default)s in the loaded version)")
     p.add_argument("--scale", type=float, default=1.0)
     p.add_argument("--engine", default="ffmpeg")
     p.add_argument("--frames", type=int)
@@ -222,7 +225,7 @@ def main():
         x265_mode=args.mode,
         preset=args.preset,
         ai_strength=0.25,
-        input_eotf="bt1886",
+        input_eotf=args.input_eotf,
         tone=args.tone,
         max_frames=args.frames,
         output_scale=args.scale,

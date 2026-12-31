@@ -7,7 +7,7 @@
 
 # sdr2hdr
 
-[日本語](#日本語) · [クイックスタート](#quick-start) · [English](#english) · [Quick Start](#quick-start-1) · [変更履歴 / Changelog](docs/changelog/0.2.0.md)
+[日本語](#日本語) · [クイックスタート](#quick-start) · [English](#english) · [Quick Start](#quick-start-1) · [変更履歴 / Changelog](docs/changelog/0.2.1.md)
 
 ## 日本語
 
@@ -33,7 +33,7 @@ SDR 動画を HDR10 向けに変換する Python ツールです。GUI と CLI �
 - **映像の安定性向上** — シーンが切り替わった際に、前の場面の明るさの影響が残りにくくなりました。
 - **HDR10 の精度向上** — 実際の映像から明るさを測定し、HDR 対応テレビやモニターの表示調整に使われるメタデータをより正確に記録します。
 - **音ずれの軽減** — 映像と音声の開始時刻の違いや、可変フレームレートの動画を適切に処理します。
-- **変換の高速化** — CPU と NVIDIA GPU の両方で処理を高速化。検証環境で CUDA / NVENC を使ったときの変換速度は、フォーク元の約 4.17 倍（1080p）、約 3.85 倍（4K）でした。
+- **変換の高速化** — CPU では入力の読み取りと映像の処理を並行し、対応する NVIDIA GPU では複数の処理をまとめて実行します。
 - **ファイル保護と信頼性の向上** — 保存前に変換結果を検査し、失敗やキャンセル時には既存の出力ファイルを保護します。途中まで変換した動画も必要に応じて別名で保存できます。
 
 ※ 変換速度は使用環境や動画、設定によって異なります。詳細は [Benchmarks](#benchmarks) を参照してください。
@@ -339,7 +339,7 @@ CLI で中止するときは `Ctrl+C` を 1 回押し、中止処理が終わる
 
 ### Benchmarks
 
-フォーク元の [jpneagle/sdr2hdr `e88923d`](https://github.com/jpneagle/sdr2hdr/tree/e88923d7e777b402db3fb3b188c803f57ddf747f) と現行の ManjuYR 版で、同じ短い動画を原寸で変換しました。表はウォームアップを除く各 6 回の中央値です。
+フォーク元の [jpneagle/sdr2hdr `e88923d`](https://github.com/jpneagle/sdr2hdr/tree/e88923d7e777b402db3fb3b188c803f57ddf747f) と ManjuYR 版 0.2.1 で、同じ短い動画を原寸で変換しました。表はウォームアップを除く各 6 回の中央値です。
 
 Windows 11、Ryzen 9 9950X3D、GeForce RTX 5080、Python 3.13、PyTorch 2.14.1（CUDA 13.0）を使用しました。両版とも同梱モデル、`portrait`、`natural`、`vivid`、BT.1886（ManjuYR 版は `auto` で判定）、FP32 です。
 
@@ -350,7 +350,25 @@ Windows 11、Ryzen 9 9950X3D、GeForce RTX 5080、Python 3.13、PyTorch 2.14.1�
 | 1080p・NumPy / x265 | 0.85 fps | 3.72 fps | 4.37× |
 | 360p・NumPy / x265 | 9.94 fps | 32.18 fps | 3.24× |
 
-この試験では、ManjuYR 版の出力ファイルは全条件で大きくなりました。4K での変換速度は 30 fps 未満です。別の試験で RTX Video SDK と OpenVINO（CPU）による超解像も確認しました。[測定条件とファイル容量](docs/RECHECK.md#benchmarks) · [画質の検証](docs/RECHECK.md#実素材の画質とレート制御)
+この試験では、ManjuYR 版の出力ファイルは全条件で大きくなりました。4K での変換速度は 30 fps 未満です。別の試験で RTX Video SDK と OpenVINO（CPU）による超解像も確認しました。[画質の検証](docs/RECHECK.md#実素材の画質とレート制御)
+
+<details>
+<summary>測定条件、速度の範囲とファイル容量</summary>
+
+| 入力と処理方法 | 枚数 | jpneagle 版 fps | ManjuYR 版 fps | 出力 MB | 最大 RSS（MiB） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1080p・CUDA / NVENC | 120 | 23.68–25.44 | 98.14–105.82 | 3.873 → 5.182 | 2,308 → 2,162 |
+| 2160p・CUDA / NVENC | 60 | 6.25–6.72 | 24.48–25.55 | 5.777 → 7.317 | 4,198 → 3,336 |
+| 1080p・NumPy / x265 | 60 | 0.80–0.86 | 3.71–3.80 | 1.215 → 2.230 | 3,032 → 2,457 |
+| 360p・NumPy / x265 | 48 | 9.89–10.06 | 31.65–32.45 | 0.144 → 0.223 | 1,132 → 1,104 |
+
+速度の範囲は最小〜最大です。右 2 列は jpneagle 版 → ManjuYR 版の順で、音声込みの MP4 容量と、子プロセスを含む最大メモリ使用量の中央値を示します。
+
+- [合成入力](docs/AUDIT.md#入力と復号検査) は H.264、8 ビット 4:2:0、BT.709、映像レンジ、30000/1001 fps、音声は AAC。目標 800 nits、AI Strength 0.25、圧縮後の光量測定はオフです。
+- 各版の `src` を `PYTHONPATH` に指定し、共通の [計測スクリプト](scripts/benchmark.py) で実行順を入れ替えて 2 組測りました。各プロセスで予熱 1 回を除き、変換開始から保存完了まで 3 回計測。速度比は丸める前の中央値から計算しました。
+- NVENC は P5 / HQ / CQ 18、x265 は medium / CRF 16。ManjuYR 版はこの表の 2160p で上限 25 Mbps を指定します。変換後の画素値や圧縮条件が異なるため、同じ画質や容量での比較ではありません。
+
+</details>
 
 ### Untested
 
@@ -392,7 +410,7 @@ This fork uses the same AI model as [jpneagle/sdr2hdr](https://github.com/jpneag
 - **More consistent picture quality** — Brightness adjustments from previous scenes are less likely to carry over after scene changes.
 - **More accurate HDR10 metadata** — Light levels are measured from the actual video, helping HDR TVs and monitors adjust brightness appropriately.
 - **Improved audio synchronization** — Better handling of different audio and video start times and variable frame rate (VFR) footage helps reduce audio drift.
-- **Faster conversion** — Both CPU and NVIDIA GPU conversion are faster. With CUDA and NVENC, we measured about 4.17× the upstream throughput at 1080p and 3.85× at 4K.
+- **Faster conversion** — On the CPU, the converter reads the next frame while processing the current one. On supported NVIDIA GPUs, it combines several operations in a single pass.
 - **Safer and more reliable exports** — Converted files are checked before being saved. Failed or cancelled conversions leave existing exports intact, and partially converted videos can be saved separately.
 
 Actual performance varies depending on hardware, source material, and settings. See [Benchmarks](#benchmarks-1) for details.
@@ -694,7 +712,7 @@ To keep your models organized, follow these recommendations.
 
 ### Benchmarks
 
-We compared upstream [jpneagle/sdr2hdr `e88923d`](https://github.com/jpneagle/sdr2hdr/tree/e88923d7e777b402db3fb3b188c803f57ddf747f) with the current ManjuYR version using the same short clips at their original resolutions. Each value is the median of six runs per version after warm-up.
+We compared upstream [jpneagle/sdr2hdr `e88923d`](https://github.com/jpneagle/sdr2hdr/tree/e88923d7e777b402db3fb3b188c803f57ddf747f) with ManjuYR version 0.2.1 using the same short clips at their original resolutions. Each value is the median of six runs per version after warm-up.
 
 We used Windows 11, a Ryzen 9 9950X3D, a GeForce RTX 5080, Python 3.13 and PyTorch 2.14.1 with CUDA 13.0. Both versions used the bundled model, `portrait`, `natural`, `vivid`, BT.1886 (detected by `auto` in the ManjuYR version) and FP32.
 
@@ -705,7 +723,25 @@ We used Windows 11, a Ryzen 9 9950X3D, a GeForce RTX 5080, Python 3.13 and PyTor
 | 1080p · NumPy / x265 | 0.85 fps | 3.72 fps | 4.37× |
 | 360p · NumPy / x265 | 9.94 fps | 32.18 fps | 3.24× |
 
-The ManjuYR version produced larger files in all four tests. Conversion at 4K stayed below 30 fps. We also tested RTX Video SDK super resolution on the GPU and OpenVINO super resolution on the CPU. See the [test setup and file sizes](docs/RECHECK.md#benchmarks) and [image quality analysis](docs/RECHECK.md#実素材の画質とレート制御) in Japanese.
+The ManjuYR version produced larger files in all four tests. Conversion at 4K stayed below 30 fps. We also tested RTX Video SDK super resolution on the GPU and OpenVINO super resolution on the CPU. See the [image quality analysis](docs/RECHECK.md#実素材の画質とレート制御) in Japanese.
+
+<details>
+<summary>Test conditions, speed ranges and file sizes</summary>
+
+| Input and processing | Frames | jpneagle fps | ManjuYR fps | Output MB | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1080p · CUDA / NVENC | 120 | 23.68–25.44 | 98.14–105.82 | 3.873 → 5.182 | 2,308 → 2,162 |
+| 2160p · CUDA / NVENC | 60 | 6.25–6.72 | 24.48–25.55 | 5.777 → 7.317 | 4,198 → 3,336 |
+| 1080p · NumPy / x265 | 60 | 0.80–0.86 | 3.71–3.80 | 1.215 → 2.230 | 3,032 → 2,457 |
+| 360p · NumPy / x265 | 48 | 9.89–10.06 | 31.65–32.45 | 0.144 → 0.223 | 1,132 → 1,104 |
+
+The speed columns show the minimum and maximum. The last two columns show jpneagle → ManjuYR medians for the MP4 file including audio and for peak memory use including child processes.
+
+- The [synthetic inputs](docs/AUDIT.md#入力と復号検査) used H.264, 8-bit 4:2:0, limited-range BT.709, 30000/1001 fps and AAC audio. We used an 800-nit target, AI strength 0.25 and no extra decode pass.
+- We pointed `PYTHONPATH` at each version’s `src` directory and used the same [benchmark script](scripts/benchmark.py) for two pairs in reverse order. Each process ran one warm-up followed by three timed conversions through file finalization. Speedups use the unrounded medians.
+- NVENC used P5 / HQ / CQ 18 and x265 used medium / CRF 16. The ManjuYR version sets a 25 Mbps ceiling for the 2160p case in this table. Pixel values and rate control differ, so equal quality and file size are not assumed.
+
+</details>
 
 ### Untested
 

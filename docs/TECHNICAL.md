@@ -1,6 +1,6 @@
 # sdr2hdr 開発者向け技術ガイド
 
-[利用者向けREADME](../README.md) · [変更履歴](changelog/0.2.0.md) · [測定記録](AUDIT.md) · [学習とエクスポート](../TRAINING_PLAN.md)
+[利用者向けREADME](../README.md) · [変更履歴](changelog/0.2.1.md) · [0.2.1 の測定記録](RECHECK.md) · [以前の監査](AUDIT.md) · [学習とエクスポート](../TRAINING_PLAN.md)
 
 このガイドは、変換処理をアプリに組み込む人、画質の回帰や同期ずれを調べる人、バックエンドを変更する人向けです。処理の入口は [`app.run_conversion`](../src/sdr2hdr/app.py) です。色や明るさを変更する前に、変換対象の**色空間、単位、解像度、フレーム時刻**を確認してください。
 

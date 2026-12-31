@@ -48,7 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--encoder", choices=ENCODERS, default="libx265")
     parser.add_argument(
         "--nvenc-mode", choices=NVENC_MODES, default="balanced",
-        help="NVENC balanced uses CQ 18. Final uses CQ 14, High tier and a 90 Mbps ceiling for larger files.",
+        help="NVENC balanced uses CQ 18 with a 25 Mbps ceiling for outputs such as 4K30. "
+             "Final uses CQ 14, High tier and a 90 Mbps ceiling for larger files.",
     )
     parser.add_argument("--x265-mode", choices=sorted(X265_PROFILE_DEFAULTS), default="balanced")
     parser.add_argument("--backend", choices=["auto", "numpy", "torch-cpu", "cuda", "xpu", "mps"], default="auto")
@@ -74,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-cuda-graphs", action="store_true",
                         help="Disable CUDA graph replay on eligible single-GPU jobs")
     parser.add_argument("--no-cuda-fusion", action="store_true",
-                        help="Use standard PyTorch operations for PQ encoding and chroma packing")
+                        help="Use PyTorch for input interpolation, masks, PQ encoding and chroma packing")
     parser.add_argument("--measure-decoded", action="store_true",
                         help="Measure MaxCLL and MaxFALL by decoding the complete HEVC output (extra pass).")
     parser.add_argument("--max-frames", type=int, help="Limit the output frame count and trim audio for previews")

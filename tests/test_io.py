@@ -20,6 +20,7 @@ class IoTests(unittest.TestCase):
         info = VideoInfo(1920, 1080, 29.97, None, "yuv420p", 10.0, "tt")
         self.assertTrue(is_interlaced_video(info))
 
+    @mock.patch("sdr2hdr.io._ffmpeg_filters", lambda: b"")
     @mock.patch("sdr2hdr.io.subprocess.Popen")
     def test_open_decoder_inserts_bwdif_for_interlaced_input(self, popen_mock: mock.Mock) -> None:
         info = VideoInfo(1440, 1080, 29.97, None, "yuv420p", 10.0, "tb")
@@ -29,12 +30,14 @@ class IoTests(unittest.TestCase):
         self.assertIn("bwdif=mode=send_frame:parity=auto:deint=all", cmd[cmd.index("-vf") + 1])
         self.assertEqual(cmd[cmd.index("-map") + 1], "0:V:0")
 
+    @mock.patch("sdr2hdr.io._ffmpeg_filters", lambda: b"T. metadata V->V")
     @mock.patch("sdr2hdr.io.subprocess.Popen")
     def test_open_decoder_skips_bwdif_for_progressive_input(self, popen_mock: mock.Mock) -> None:
         info = VideoInfo(1920, 1080, 23.976, None, "yuv420p", 10.0, "progressive")
         open_decoder("input.mp4", info)
         cmd = popen_mock.call_args.args[0]
         filters = cmd[cmd.index("-vf") + 1]
+        self.assertLess(filters.index("metadata=mode=print"), filters.index("fps=fps="))
         self.assertNotIn("bwdif", filters)
         self.assertIn("fps=fps=", filters)
         self.assertIn("in_color_matrix=bt709", filters)

@@ -8,6 +8,7 @@ The comparison target is a display transform, not a graded HDR original.
 import argparse
 import json
 import subprocess as sp
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -130,6 +131,23 @@ def generate(path):
     sp.run(cmd, check=True, input=b"".join(a.tobytes() for a in patterns()))
 
 
+def check_stream(info):
+    expected = {
+        "width": W, "height": H, "codec_name": "hevc", "profile": "Main 10",
+        "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084", "color_space": "bt2020nc",
+        "color_primaries": "bt2020", "color_range": "tv", "chroma_location": "left",
+    }
+    for key, value in expected.items():
+        if info.get(key) != value:
+            raise ValueError(f"Expected {key}={value} for the HDR10 signal test, got {info.get(key)}")
+    try:
+        rate = Fraction(info.get("avg_frame_rate") or "0")
+    except (ValueError, ZeroDivisionError):
+        rate = None
+    if rate != 24:
+        raise ValueError("Expected the 24 fps signal test")
+
+
 def decode(path):
     # Only read the 40 frames plus a single excess-frame sentinel.
     info = json.loads(
@@ -141,23 +159,18 @@ def decode(path):
                 "-select_streams",
                 "V:0",
                 "-show_entries",
-                "stream=width,height,pix_fmt,color_transfer,color_space,color_primaries",
+                "stream=width,height,codec_name,profile,pix_fmt,color_transfer,color_space,color_primaries,"
+                "color_range,chroma_location,avg_frame_rate",
                 "-of",
                 "json",
                 str(path.absolute()),
             ],
             timeout=20,
         )
-    )["streams"][0]
-    expected = (W, H, "yuv420p10le", "smpte2084", "bt2020nc", "bt2020")
-    if (
-        tuple(
-            info.get(k)
-            for k in ("width", "height", "pix_fmt", "color_transfer", "color_space", "color_primaries")
-        )
-        != expected
-    ):
-        raise ValueError(f"Expected the native 768x384 HDR10 signal test, got {info}")
+    ).get("streams", [])
+    if not info:
+        raise ValueError("No video stream for the HDR10 signal test")
+    check_stream(info[0])
     yuv = sp.check_output(
         [
             "ffmpeg",
@@ -177,7 +190,8 @@ def decode(path):
             "-pix_fmt",
             "yuv420p10le",
             "-",
-        ]
+        ],
+        timeout=90,
     )
     for raw in np.frombuffer(yuv, dtype="<u2").reshape(-1, H * W * 3 // 2):
         codes = raw[: W * H].reshape(H, W).astype(np.float64)
@@ -191,14 +205,32 @@ def decode(path):
         yield nits(np.stack([r, g, b], axis=2)), codes
 
 
+def chart_chroma(center, reference):
+    # Exclude the two rows of neutral greys, where hue is undefined.
+    def chroma(rgb):
+        _, t, p = np.moveaxis(itp(rgb)[1:3], -1, 0)
+        return 2 * t + 1j * p
+
+    original = chroma(reference)
+    actual = chroma(center)
+    visible = np.abs(actual) > 1e-8
+    if not visible.any():
+        raise ValueError("The reconstructed colour chart has no measurable chroma")
+    offset = np.angle((actual * np.conjugate(original))[visible], deg=True)
+    return np.mean(np.abs(offset)), np.mean(np.abs(actual) / np.abs(original))
+
+
 def assess(path, white):
     reference = (COLOURS.astype(np.float64) / 255) ** 2.4 @ MAT.T * white
     means, fixed, peaks, frames = [], [], [], []
+    peak_y, outside = 0.0, 0
     ramp, bars, chroma, illum = [], [], [], []
     for i, (img, codes) in enumerate(decode(path)):
         means.append(img.mean())
         peaks.append(img.max())
         frames.append(img.max(axis=2).mean())
+        peak_y = max(peak_y, float((img @ [0.2627, 0.6780, 0.0593]).max()))
+        outside += int(np.count_nonzero((codes < 64) | (codes > 940)))
         if i == 7:
             center = img.reshape(4, 96, 8, 96, 3)[:, 24:-24, :, 24:-24].mean(axis=(1, 3))
             delta = 720 * np.linalg.norm(itp(center) - itp(reference), axis=-1)
@@ -219,6 +251,7 @@ def assess(path, white):
         raise ValueError(f"frame count {len(means)}")
     code = np.sum(ramp, axis=0) / (len(ramp) * H * 3)
     ideal = 64 + 876 * pq(white * (np.arange(256) / 255) ** 2.4)
+    hue_error, chroma_ratio = chart_chroma(center, reference)
     record = dict(
         white=white,
         flat_white_nits=means[4],
@@ -227,10 +260,14 @@ def assess(path, white):
         white_patch=center[0, -1].mean(),
         deITP_mean=delta.mean(),
         deITP_max=delta.max(),
+        hue_mae_deg=hue_error,
+        chroma_ratio=chroma_ratio,
         skin_de=delta[1, 6:].mean(),
         grey_mae=diff[0].mean(),
         peak_maxRGB=max(peaks),
         maxfall_maxRGB=max(frames),
+        peak_Y=peak_y,
+        luma_outside_nominal=outside,
         ramp_inversions=int(np.count_nonzero(np.diff(code) < 0)),
         ramp_min_step=np.min(np.diff(code)),
         ramp_levels=int(np.unique(np.rint(code)).size),

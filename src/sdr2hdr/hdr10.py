@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import struct
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO, Callable
@@ -62,6 +64,8 @@ def measure_decoded_light_levels(
     optional extra pass includes codec overshoots. Peaks depend on the chroma
     reconstruction filter and may exceed the nominal mastering display peak.
     """
+    if cancelled():
+        return None
     info = ffprobe_video(str(video))
     if not info.high_depth or info.color_transfer != "smpte2084" or info.color_space != "bt2020nc":
         raise RuntimeError("Expected a high bit-depth HEVC PQ/BT.2020 intermediate.")
@@ -71,25 +75,43 @@ def measure_decoded_light_levels(
     peak = count = 0
     fall = 0.0
     filtered = supports_maxrgb_filter() and info.pix_fmt == "yuv420p10le"
-    maximum = np.empty((info.height, info.width), dtype="<u2")
-    frame = maximum if filtered else np.empty((*maximum.shape, 3), dtype="<u2")
-    decoder = open_maxrgb_decoder(video, info) if filtered else open_decoder(str(video), info, sample_every=1)
-    try:
-        start_stderr_drain(decoder)
-        while not cancelled():
-            if not read_frame_into(decoder, frame):
-                break
-            if not filtered:
-                np.maximum(frame[..., 0], frame[..., 1], out=maximum)
-                np.maximum(maximum, frame[..., 2], out=maximum)
-            peak = max(peak, int(maximum.max()))
-            fall = max(fall, _average_maxrgb(maximum, table))
-            count += 1
-        else:
-            return None
-        finalize_process(decoder, "light level decoder")
-    finally:
-        abort_process(decoder)
+    shape = (info.height, info.width)
+    frame = np.empty(shape if filtered else (*shape, 3), dtype="<u2")
+    spare = np.empty_like(frame)
+    if not filtered:
+        maximum = np.empty(shape, dtype="<u2")
+    # Overlap the pipe transfer with the histogram on the preceding picture.
+    # A single read may be outstanding. Abort the child before joining the
+    # reader so cancellation also works while FFmpeg is blocked.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sdr2hdr-scan") as reader:
+        decoder = open_maxrgb_decoder(video, info) if filtered else open_decoder(str(video), info, sample_every=1)
+        try:
+            start_stderr_drain(decoder)
+            pending = reader.submit(read_frame_into, decoder, spare)
+            deadline = time.monotonic() + 120
+            while not cancelled():
+                if not pending.done() and not wait([pending], timeout=0.1).done:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Light level decoder stalled")
+                    continue
+                if not pending.result():
+                    break
+                frame, spare = spare, frame
+                pending = reader.submit(read_frame_into, decoder, spare)
+                deadline = time.monotonic() + 120
+                if filtered:
+                    maximum = frame
+                else:
+                    np.maximum(frame[..., 0], frame[..., 1], out=maximum)
+                    np.maximum(maximum, frame[..., 2], out=maximum)
+                peak = max(peak, int(maximum.max()))
+                fall = max(fall, _average_maxrgb(maximum, table))
+                count += 1
+            else:
+                return None
+            finalize_process(decoder, "light level decoder")
+        finally:
+            abort_process(decoder)
     if count != expected_frames:
         raise RuntimeError(f"Decoded {count} frames while measuring light levels, expected {expected_frames}")
     return round(float(table[peak])), round(fall)

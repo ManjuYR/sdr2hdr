@@ -85,18 +85,39 @@ def extract_frame(input_path: str, time_sec: float, output_path: str) -> None:
 def extract_raw_frame(
     input_path: str, time_sec: float, width: int, height: int, pix_fmt: str, *, info: VideoInfo | None = None,
 ) -> np.ndarray:
+    """Return the picture on screen at a time relative to the first video PTS."""
     if pix_fmt not in {"rgb24", "rgb48le"} or not np.isfinite(time_sec) or time_sec < 0:
         raise ValueError("Invalid review sample format or time.")
     info = info or ffprobe_video(input_path)
-    if info.duration is not None and time_sec < info.duration:
-        # A one-frame input has no picture starting at its midpoint.
-        time_sec = min(time_sec, max(0.0, info.duration - 1 / info.fps - 0.001))
-    cmd = [
-        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-ss", f"{time_sec:.9f}",
-        "-i", str(Path(input_path).absolute()), "-map", "0:V:0", "-frames:v", "1",
-        "-vf", input_scale_filter(info), "-pix_fmt", pix_fmt, "-f", "rawvideo", "-",
-    ]
-    result = subprocess.run(cmd, check=True, capture_output=True, timeout=90)
+    # Seeking can land *after* the requested picture in transport streams.
+    # Reject these late starts, try a preceding GOP, then decode from zero.
+    seeks = []
+    if info.seek_origin is not None and time_sec:
+        seeks.append(time_sec)
+        if time_sec > 12:
+            seeks.append(time_sec - 12)
+    seeks.append(0.0)
+    for seek in seeks:
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-xerror"]
+        filters = []
+        if seek:
+            cmd += ["-copyts", "-ss", f"{info.start_offset + seek:.9f}", "-noaccurate_seek"]
+            target = info.seek_origin + time_sec
+            # ffprobe reports start times to the nearest microsecond.
+            filters.extend([f"setpts=PTS-floor({target + 0.0000005:.9f}/TB)", "trim=end=1",
+                            "select='lte(start_pts,0)'"])
+        else:
+            # Keep an exact boundary such as 1001/30000 s on its own
+            # picture. Truncating to nanoseconds can move it one tick back.
+            filters.append(f"setpts=PTS-STARTPTS-floor(({time_sec:.12f}+1e-10)/TB)")
+        # Round timestamps up on a one-second grid. At zero the fps filter
+        # keeps the last picture at or before the target, including VFR holds.
+        filters += ["fps=1:round=up:start_time=0:eof_action=pass", input_scale_filter(info)]
+        cmd += [*info.input_rate_args, "-i", str(Path(input_path).absolute()), "-map", "0:V:0", "-frames:v", "1",
+                "-vf", ",".join(filters), "-fps_mode", "passthrough", "-pix_fmt", pix_fmt, "-f", "rawvideo", "-"]
+        result = subprocess.run(cmd, check=True, capture_output=True, timeout=90)
+        if result.stdout:
+            break
     dtype = np.dtype("<u2" if pix_fmt == "rgb48le" else "u1")
     expected = width * height * 3 * dtype.itemsize
     if len(result.stdout) != expected:
@@ -257,7 +278,7 @@ def build_frames_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Extract preview frames from a video.")
     parser.add_argument("input", help="Input video path")
     parser.add_argument("output_dir", help="Directory to write PNG frames")
-    parser.add_argument("--times", help="Comma-separated times in seconds")
+    parser.add_argument("--times", help="Comma-separated seconds from the first video frame")
     parser.add_argument("--count", type=int, default=4, help="Number of evenly spaced frames when --times is omitted")
     parser.add_argument("--prefix", default="frame", help="Output file prefix")
     parser.add_argument("--hdr-preview", action="store_true", help="Apply a simple HDR-to-SDR preview tone map")
@@ -271,7 +292,7 @@ def build_compare_parser() -> argparse.ArgumentParser:
     parser.add_argument("sdr_input", help="Original SDR video path")
     parser.add_argument("hdr_input", help="Converted HDR10 video path")
     parser.add_argument("output_dir", help="Directory to write comparison PNG files")
-    parser.add_argument("--times", help="Comma-separated times in seconds")
+    parser.add_argument("--times", help="Comma-separated seconds from each video's first frame")
     parser.add_argument("--count", type=int, default=4, help="Number of evenly spaced frames when --times is omitted")
     parser.add_argument("--metrics-json", help="Optional path to write comparison metrics as JSON")
     return parser

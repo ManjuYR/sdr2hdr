@@ -47,6 +47,26 @@ def test_matrix_and_uv_order(matrix, kr, kb):
     np.testing.assert_allclose(out[0, 0] / 65535, [b, g, r], atol=1 / 65535)
 
 
+@pytest.mark.parametrize("depth", [8, 10, 12, 16])
+def test_planar_saturates_after_matrix_and_preserves_input(depth):
+    # At top-left chroma sites no interpolation is necessary. Exercise both
+    # sides of the video range, including values outside displayable RGB.
+    info = _info(width=128, height=36, pix_fmt="yuv420p" if depth == 8 else f"yuv420p{depth}le",
+                 chroma_location="topleft")
+    raw = np.random.default_rng(5).integers(0, 1 << depth, (54, 128),
+                                            dtype=np.uint8 if depth == 8 else np.uint16)
+    raw.setflags(write=False)
+    result = Planar420(info).bgr16(raw)
+    assert result.dtype == np.uint16
+    step = 1 << (depth - 8)
+    y = (raw[:36:2, ::2].astype(float) / step - 16) / 219
+    cb, cr = (raw[36:].reshape(2, 18, 64).astype(float) / step - 128) / 224
+    b, r = y + 1.8556 * cb, y + 1.5748 * cr
+    g = (y - .0722 * b - .2126 * r) / .7152
+    expected = np.clip(np.stack([b, g, r], axis=-1), 0, 1) * 65535
+    np.testing.assert_allclose(result[::2, ::2], expected, rtol=0, atol=.52)
+
+
 def test_chroma_location_and_unsupported_layouts():
     raw = np.full((12, 12), 128, np.uint8)
     raw[8:10].reshape(4, 6)[:, 2] += 40
@@ -67,3 +87,40 @@ def test_cpu_gpu_chroma_phase_and_range_agree(location):
     numpy_rgb = Planar420(info).bgr16(x)[..., ::-1] / 65535
     gpu_rgb = Planar420(info, cuda=True).rgb_tensor(x).clamp_(0, 1).cpu().numpy()
     np.testing.assert_allclose(gpu_rgb, numpy_rgb, atol=5e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.__version__.startswith("2.14."),
+                    reason="Optional CUDA kernel launcher unavailable")
+@pytest.mark.parametrize("depth", [8, 10, 12, 16])
+@pytest.mark.parametrize("location", ["left", "center", "topleft", "top", "bottomleft", "bottom"])
+def test_fused_unpack_keeps_exact_quarter_samples_at_uhd_width(depth, location):
+    # A normalized float32 grid can be off by >20 RGB16 codes at this width.
+    from sdr2hdr._cuda_pack import _compile
+
+    try:
+        _compile(torch.cuda.current_device(), "_pack.cu", "convert")
+    except (AttributeError, OSError, RuntimeError) as exc:
+        pytest.skip(f"NVRTC unavailable ({type(exc).__name__})")
+    info = _info(width=3840, height=14, pix_fmt="yuv420p" if depth == 8 else f"yuv420p{depth}le",
+                 chroma_location=location, color_range="pc" if depth in (8, 16) else "tv")
+    x = np.random.default_rng(317).integers(0, 1 << depth, size=(21, 3840),
+                                            dtype=np.uint8 if depth == 8 else np.uint16)
+    converter = Planar420(info, cuda=True, fused=True)
+    assert converter.unpack is not None
+    actual = converter.rgb_tensor(x).clamp_(0, 1).cpu().numpy()
+    np.testing.assert_allclose(actual * 65535, Planar420(info).bgr16(x)[..., ::-1], atol=0.55, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_unsuitable_unpack_kernel_falls_back_to_pytorch(monkeypatch):
+    from sdr2hdr import _cuda_pack
+
+    def corrupt(**kwargs):
+        kwargs["args"][-1].zero_()
+
+    monkeypatch.setattr(_cuda_pack, "_compile", lambda *args: corrupt)
+    info = _info(width=18, height=14)
+    x = np.arange(21 * 18, dtype=np.int32).astype(np.uint8).reshape(21, 18)
+    converter = Planar420(info, cuda=True, fused=True)
+    assert converter.unpack is None
+    torch.testing.assert_close(converter.rgb_tensor(x), Planar420(info, cuda=True).rgb_tensor(x))

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import math
 import warnings
+from copy import copy
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -43,6 +44,30 @@ def total_variation_loss(tensor: torch.Tensor) -> torch.Tensor:
     return dx + dy
 
 
+def _frame_numbers(paths: list[Path]) -> list[int]:
+    """Read just the scalar source index, without decompressing the RGB planes."""
+    recorded = []
+    for path in paths:
+        if path.is_file():
+            with np.load(path, allow_pickle=False) as pair:
+                if "source_frame" in pair.files:
+                    value = pair["source_frame"]
+                    if value.shape != () or value.dtype.kind not in "iu" or int(value) < 0:
+                        raise ValueError(f"Invalid source_frame in training pair: {path}")
+                    recorded.append(int(value))
+    if recorded:
+        if len(recorded) != len(paths):
+            raise ValueError("Mixed source_frame metadata for one video. Prepare all variants together.")
+        return recorded
+    # Older datasets only have the sample counter. A tail split must be
+    # numeric even when those filenames don't contain leading zeroes.
+    counters = [path.stem.rpartition("_frame_")[2].split("_", 1)[0] for path in paths]
+    if all(value.isdecimal() for value in counters):
+        return [int(value) for value in counters]
+    order = {label: index for index, label in enumerate(sorted(set(counters)))}
+    return [order[value] for value in counters]
+
+
 def split_train_val_indices(paths: list[Path], val_fraction: float = 0.1) -> tuple[list[int], list[int]]:
     """Split samples by source video so near-duplicate frames and degradation
     variants of the same clip never land in both train and val."""
@@ -56,18 +81,18 @@ def split_train_val_indices(paths: list[Path], val_fraction: float = 0.1) -> tup
     if len(keys) < 2:
         # Keep every degradation of the same frame on one side. A single
         # sample cannot be used as both training and validation data.
-        groups.clear()
-        for index, path in enumerate(paths):
-            _, _, frame = path.stem.rpartition("_frame_")
-            groups.setdefault(frame.split("_", 1)[0], []).append(index)
-        keys = sorted(groups)
-        if len(keys) < 2:
+        frames: dict[int, list[int]] = {}
+        for index, frame in enumerate(_frame_numbers(paths)):
+            frames.setdefault(frame, []).append(index)
+        if len(frames) < 2:
             raise ValueError("Training requires at least two distinct source frames.")
         warnings.warn("One source video: validation is a held-out tail, not independent footage.", stacklevel=2)
-    val_count = min(len(keys) - 1, max(1, round(len(keys) * val_fraction)))
-    val_keys = set(keys[-val_count:])
-    train_indices = [index for key in keys if key not in val_keys for index in groups[key]]
-    val_indices = [index for key in keys if key in val_keys for index in groups[key]]
+        ordered = [frames[key] for key in sorted(frames)]
+    else:
+        ordered = [groups[key] for key in keys]
+    val_count = min(len(ordered) - 1, max(1, round(len(ordered) * val_fraction)))
+    train_indices = [index for group in ordered[:-val_count] for index in group]
+    val_indices = [index for group in ordered[-val_count:] for index in group]
     return train_indices, val_indices
 
 
@@ -190,7 +215,9 @@ def main() -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     train_source = HDRSDRPairDataset(args.data_dir, patch_size=args.patch_size, training=True, seed=args.seed)
-    val_source = HDRSDRPairDataset(args.data_dir, patch_size=args.patch_size, training=False, seed=args.seed)
+    # A second directory scan can give the same index a different meaning.
+    val_source = copy(train_source)
+    val_source.training = False
     train_indices, val_indices = split_train_val_indices(train_source.paths, args.val_fraction)
     split_signature = _split_signature(train_source.paths, val_indices)
     train_dataset = Subset(train_source, train_indices)

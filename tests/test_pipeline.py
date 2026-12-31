@@ -21,6 +21,7 @@ import pytest
 from sdr2hdr import app
 from sdr2hdr import hdr10
 from sdr2hdr import io as video_io
+from sdr2hdr import review
 from sdr2hdr.app import (
     CancelToken,
     ConversionCallbacks,
@@ -162,6 +163,29 @@ def test_rgb_studio_levels_and_linear_input(tmp_path, depth, fmt):
 
 
 @ffmpeg
+@pytest.mark.parametrize("depth", [8, 10, 12, 16])
+@pytest.mark.parametrize("full", [False, True])
+def test_gray_ramp_uses_the_signalled_range(tmp_path, depth, full):
+    path = tmp_path / "gray.mkv"
+    fmt = "gray" if depth == 8 else f"gray{depth}le"
+    level = "pc" if full else "tv"
+    low, high = (0, 2**depth - 1) if full else (16 << (depth - 8), 235 << (depth - 8))
+    codes = np.linspace(low, high, 128).round().astype(np.uint8 if depth == 8 else "<u2")
+    ramp = np.tile(codes, (32, 1))
+    # Tag both sides so generating the fixture cannot silently rescale the ramp.
+    _ff("-f", "rawvideo", "-s", "128x32", "-pix_fmt", fmt, "-color_range", level,
+        "-i", "-", "-c:v", "ffv1", "-level", "3", "-color_range", level, path, stdin=ramp.tobytes())
+    info = video_io.ffprobe_video(str(path))
+    assert info.color_range == level
+    with video_io.open_decoder(str(path), info) as proc:
+        raw, err = proc.communicate(timeout=10)
+        assert proc.returncode == 0, err
+    bgr = np.frombuffer(raw, dtype="<u2" if info.high_depth else np.uint8).reshape(32, 128, 3)
+    expected = (ramp.astype(float) - low) / (high - low) * np.iinfo(bgr.dtype).max
+    np.testing.assert_allclose(bgr, np.repeat(expected[..., None], 3, axis=2), atol=2 if info.high_depth else 0.51)
+
+
+@ffmpeg
 def test_single_black_frame_and_odd_size(tmp_path):
     path, out = tmp_path / "odd.mkv", tmp_path / "black.mkv"
     _ff("-f", "rawvideo", "-s", "129x81", "-pix_fmt", "bgr24", "-framerate", "25", "-i", "-",
@@ -175,17 +199,33 @@ def test_single_black_frame_and_odd_size(tmp_path):
 
 
 @pytest.mark.parametrize("mode,cq", [("balanced", "18"), ("final", "14")])
-def test_nvenc_rate_control(monkeypatch, tmp_path, mode, cq):
+@pytest.mark.parametrize("width,height,fps,budget", [
+    (1920, 1080, 60, None), (2048, 1088, 30, None), (2560, 1440, 60, "25M"),
+    (3840, 2160, Fraction(30000, 1001), "25M"), (3840, 2160, 60, None),
+    (4096, 2176, 30, "25M"), (4096, 2178, 24, None),
+])
+def test_nvenc_rate_control(monkeypatch, tmp_path, mode, cq, width, height, fps, budget):
     monkeypatch.setattr(video_io.subprocess, "Popen", lambda cmd, **kw: cmd)
-    info = video_io.VideoInfo(1920, 1080, 30, 10, "yuv420p", None, None)
+    info = video_io.VideoInfo(width, height, float(fps), 10, "yuv420p", None, None, rate=Fraction(fps))
     cmd = video_io.open_encoder(str(tmp_path / "v.mp4"), "in", info, 800, "hevc_nvenc",
                                 input_yuv420=True, nvenc_mode=mode)
     assert cmd[cmd.index("-cq") + 1] == cq
     if mode == "final":
         assert cmd[cmd.index("-maxrate") + 1] == "90M"
         assert cmd[cmd.index("-tier") + 1] == "high"
+    elif budget:
+        assert "-tier" not in cmd and cmd[cmd.index("-maxrate") + 1] == budget
     else:
         assert "-tier" not in cmd and "-maxrate" not in cmd
+
+
+def test_nvenc_budget_uses_resized_dimensions(monkeypatch, tmp_path):
+    monkeypatch.setattr(video_io.subprocess, "Popen", lambda cmd, **kw: cmd)
+    monkeypatch.setattr(video_io, "has_zscale", lambda: False)
+    info = video_io.VideoInfo(1920, 1080, 30, 10, "yuv420p", None, None)
+    cmd = video_io.open_encoder(str(tmp_path / "v.mp4"), "in", info, 800, "hevc_nvenc",
+                                output_width=3840, output_height=2160)
+    assert cmd[cmd.index("-maxrate") + 1] == "25M"
 
 
 @ffmpeg
@@ -220,6 +260,197 @@ def test_rotation_and_pixel_aspect_are_applied_once(video, tmp_path):
     run_conversion(_request(path, out, max_frames=3))
     info = video_io.ffprobe_video(str(out))
     assert (info.width, info.height, info.sar, info.rotation) == (80, 128, Fraction(3, 4), 0)
+
+
+@ffmpeg
+@pytest.mark.parametrize("count", [1, 3])
+def test_short_matroska_keeps_real_video_delay(tmp_path, count):
+    src, out = tmp_path / "delayed.mkv", tmp_path / "delayed.mp4"
+    _ff("-f", "lavfi", "-itsoffset", "0.375", "-i", "testsrc2=s=128x80:r=24:d=1",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1",
+        "-vf", f"select='lt(n,{count})'", "-fps_mode", "passthrough",
+        "-c:v", "libx264", "-c:a", "aac", src)
+    before = _probe(src)
+    delay = min(_times(before, 0)) - min(_times(before, 1))
+    assert delay > 0.35
+    info = video_io.ffprobe_video(str(src))
+    assert info.duration == pytest.approx(count / 24, abs=.002)
+    review.extract_raw_frame(str(src), info.duration * .9, 128, 80, "rgb24", info=info)
+    result = run_conversion(_request(src, out))
+    assert result.processed_frames == count
+    after = _probe(out)
+    assert min(_times(after, 0)) - min(_times(after, 1)) == pytest.approx(delay, abs=0.002)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_short_vfr_duration_uses_complete_presentation_timeline(monkeypatch, partial):
+    video = dict(codec_type="video", width=128, height=80, nb_frames="3", avg_frame_rate="15/1",
+                 r_frame_rate="25/1", duration="0.200", start_time="0.375")
+    # The last displayed frame precedes the final packet in decode order.
+    packets = [dict(pts_time=p, duration_time="0.040") for p in ("0.375", "0.495", "0.415")]
+
+    def probe(path, *args):
+        if "-read_intervals" in args:
+            return {"packets": packets[:-1] if partial else packets}
+        return {"streams": [video]}
+
+    monkeypatch.setattr(video_io, "_probe", probe)
+    info = video_io.ffprobe_video("vfr.mp4")
+    assert info.duration == pytest.approx(.200 if partial else .160)
+    assert info.frame_rate == Fraction(15)
+
+
+@ffmpeg
+@pytest.mark.parametrize("ext", ["mp4", "mkv", "ts"])
+def test_review_selects_picture_on_screen_across_delay_and_vfr_hold(tmp_path, ext):
+    src = tmp_path / f"時刻 #1.{ext}"
+    _ff("-f", "lavfi", "-itsoffset", "0.375", "-i", "testsrc2=s=128x80:r=24:d=1",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=2",
+        "-vf", "select='not(between(n,7,12))'", "-fps_mode", "passthrough",
+        "-g", "120", "-c:v", "libx264", "-c:a", "aac", src)
+    info = video_io.ffprobe_video(str(src))
+    raw = _ff("-i", src, "-map", "0:V:0", "-vf", video_io.input_scale_filter(info),
+              "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1")
+    pictures = np.frombuffer(raw, "u1").reshape(18, 80, 128, 3)
+    assert not np.array_equal(pictures[6], pictures[7])
+    for seconds, index in ((0., 0), (.43, 6), (.55, 7), (.98, 17)):
+        actual = review.extract_raw_frame(str(src), seconds, 128, 80, "rgb24", info=info)
+        np.testing.assert_array_equal(actual, pictures[index])
+
+
+@ffmpeg
+@pytest.mark.parametrize("muxer,codec,rate", [
+    ("h264", "libx264", "30000/1001"),
+    ("h264", "libx264", "7"),
+    ("hevc", "libx265", "30"),
+    ("mpeg2video", "mpeg2video", "24000/1001"),
+    ("m4v", "mpeg4", "30000/1001"),
+    ("m4v", "mpeg4", "240/7"),
+    ("m4v", "mpeg4", "27"),
+    ("m4v", "mpeg4", "30"),
+])
+def test_raw_stream_has_no_drops_and_review_respects_exact_boundaries(tmp_path, muxer, codec, rate):
+    src = tmp_path / f"raw.{muxer}"
+    # The demuxer may report 25 fps regardless of the actual picture rate.
+    # Use more than 32 pictures and reorder some of them across the probe end.
+    _ff("-f", "lavfi", "-i", f"testsrc2=s=160x96:r={rate}", "-frames:v", "38",
+        "-pix_fmt", "yuv420p", "-c:v", codec, "-bf", "2", "-g", "20", "-f", muxer, src)
+    info = video_io.ffprobe_video(str(src))
+    assert info.frame_rate == Fraction(rate)
+    assert "-nofind_stream_info" in info.input_rate_args
+    expected = _ff("-i", src, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
+    assert len(expected) == 38 * 160 * 96 * 3 // 2
+    with video_io.open_decoder(str(src), info, planar=True) as decoder:
+        raw, err = decoder.communicate(timeout=15)
+        assert decoder.returncode == 0, err
+        assert raw == expected
+
+    rgb = _ff("-i", src, "-vf", video_io.input_scale_filter(info),
+              "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+    frames = np.frombuffer(rgb, "u1").reshape(38, 96, 160, 3)
+    assert not np.array_equal(frames[1], frames[2])
+    boundary = float(2 / Fraction(rate))
+    for t, index in ((boundary - 1e-6, 1), (boundary, 2)):
+        result = review.extract_raw_frame(str(src), t, 160, 96, "rgb24", info=info)
+        np.testing.assert_array_equal(result, frames[index])
+
+
+@ffmpeg
+def test_elementary_aspect_change_preserves_existing_output(tmp_path):
+    def segment(sar):
+        return _ff("-f", "lavfi", "-i", "testsrc2=size=160x96:r=25:d=0.4", "-vf", f"setsar={sar}",
+                   "-c:v", "libx264", "-bf", "0", "-g", "10", "-f", "h264", "-")
+
+    raw, out = tmp_path / "aspect.h264", tmp_path / "existing.mp4"
+    raw.write_bytes(segment("1/1") + segment("4/3"))
+    out.write_bytes(b"original")
+    with pytest.raises(ValueError, match="sample aspect ratio changed"):
+        run_conversion(_request(raw, out))
+    assert out.read_bytes() == b"original"
+    assert not list(tmp_path.glob(".sdr2hdr-*"))
+
+
+@ffmpeg
+def test_raw_mpeg4_without_picture_duration_keeps_a_single_frame(tmp_path):
+    src = tmp_path / "single.m4v"
+    _ff("-f", "lavfi", "-i", "testsrc2=s=160x96:r=24000/1001", "-frames:v", "1",
+        "-c:v", "mpeg4", "-bf", "2", "-f", "m4v", src)
+    info = video_io.ffprobe_video(str(src))
+    with video_io.open_decoder(str(src), info, planar=True) as decoder:
+        raw, err = decoder.communicate(timeout=15)
+        assert decoder.returncode == 0, err
+        assert len(raw) == 160 * 96 * 3 // 2
+
+
+@pytest.mark.parametrize("sample", [[], [{}], [{"duration": 0}], [{"duration": 2}, {"duration": 3}],
+                                     [{"best_effort_timestamp": i} for i in (0, 40, 80, 160)]])
+def test_elementary_timing_does_not_force_an_unproven_rate(monkeypatch, sample):
+    def probe(path, *args):
+        if "-read_intervals" in args:
+            return {"frames": sample}
+        stream = dict(codec_type="video", width=160, height=96, time_base="1/1000", avg_frame_rate="25/1")
+        return {"streams": [stream], "format": {"format_name": "m4v"}}
+
+    monkeypatch.setattr(video_io, "_probe", probe)
+    info = video_io.ffprobe_video("raw.m4v")
+    assert info.frame_rate == 25 and not info.input_rate_args
+
+
+@ffmpeg
+@pytest.mark.parametrize("size", ["160x96", "320x192", "96x160"])
+def test_decoder_reinitialization_cannot_publish_a_short_video(tmp_path, size):
+    def segment(resolution, colour):
+        return _ff("-f", "lavfi", "-i", f"color=c={colour}:size={resolution}:r=25:d=0.4",
+                   "-c:v", "libx264", "-bf", "0", "-g", "10", "-f", "h264", "-")
+
+    stream, src, out = tmp_path / "mixed.h264", tmp_path / "mixed.mp4", tmp_path / "out.mp4"
+    stream.write_bytes(segment("160x96", "yellow") + segment(size, "lime"))
+    _ff("-fflags", "+genpts", "-framerate", "25", "-i", stream, "-c:v", "copy", src)
+    assert len(_times(_probe(src), 0)) == 20
+    if size == "160x96":
+        assert run_conversion(_request(src, out)).processed_frames == 20
+    else:
+        out.write_bytes(b"original")
+        with pytest.raises(RuntimeError, match="format changed|decoder failed"):
+            run_conversion(_request(src, out))
+        assert out.read_bytes() == b"original"
+        assert not list(tmp_path.glob(".sdr2hdr-*"))
+
+
+@ffmpeg
+@pytest.mark.parametrize("ext", ["h264", "mp4"])
+@pytest.mark.parametrize("trc,primaries", [("smpte2084", "bt709"), ("arib-std-b67", "bt709"), ("bt709", "bt2020")])
+def test_midstream_color_change_preserves_existing_output(tmp_path, ext, trc, primaries, monkeypatch):
+    def segment(transfer, colors):
+        # FFmpeg 7 also needs the frame tags, not just the encoder options.
+        tags = f"setparams=range=tv:colorspace=bt709:color_trc={transfer}:color_primaries={colors}"
+        return _ff("-f", "lavfi", "-i", "testsrc2=size=96x64:r=25:d=0.4", "-c:v", "libx264",
+                   "-bf", "0", "-g", "10", "-vf", tags, "-colorspace", "bt709", "-color_range", "tv",
+                   "-color_trc", transfer, "-color_primaries", colors, "-f", "h264", "-")
+
+    # Size, depth, range and matrix stay constant. FFmpeg can keep the
+    # same filter graph even though the second segment needs another EOTF.
+    raw = tmp_path / "mixed.h264"
+    raw.write_bytes(segment("bt709", "bt709") + segment(trc, primaries))
+    src, out = raw.with_suffix(f".{ext}"), tmp_path / "existing.mp4"
+    if ext == "mp4":
+        _ff("-fflags", "+genpts", "-framerate", "25", "-i", raw, "-c:v", "copy", src)
+    frames = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "frame=color_transfer,color_primaries",
+        "-of", "json", str(src),
+    ], timeout=15))["frames"]
+    assert [(f["color_transfer"], f["color_primaries"]) for f in frames] == (
+        [("bt709", "bt709")] * 10 + [(trc, primaries)] * 10
+    )
+    if ext == "mp4":
+        # Forced terminal colours must not hide the filter's prefix.
+        monkeypatch.delenv("AV_LOG_FORCE_NOCOLOR", raising=False)
+        monkeypatch.setenv("AV_LOG_FORCE_COLOR", "1")
+    out.write_bytes(b"original")
+    with pytest.raises(RuntimeError, match="format changed"):
+        run_conversion(_request(src, out))
+    assert out.read_bytes() == b"original"
+    assert not list(tmp_path.glob(".sdr2hdr-*"))
 
 
 @ffmpeg
@@ -498,6 +729,33 @@ def test_partial_raw_reads_and_truncation():
         video_io.read_frame(SimpleNamespace(stdout=Stream(b"123")), 2, 2)
 
 
+def test_cpu_planar_prefetch_preserves_sequence_and_processing_thread(monkeypatch):
+    from sdr2hdr._planar import Planar420
+
+    info = video_io.VideoInfo(8, 6, 24, 7, "yuv420p", None, "progressive")
+    frames = np.random.default_rng(160).integers(16, 236, (7, 9, 8), dtype=np.uint8)
+    planar = Planar420(info)
+    expected = b"".join(planar.bgr16(frame).tobytes() for frame in frames)
+    caller = threading.current_thread()
+    original = planar.bgr16
+
+    def unpack(frame):
+        assert threading.current_thread() is not caller
+        return original(frame)
+
+    def render(frame):
+        assert threading.current_thread() is caller
+        return frame
+
+    monkeypatch.setattr(planar, "bgr16", unpack)
+    monkeypatch.setattr(app, "finalize_process", lambda *args: None)
+    decoder = SimpleNamespace(stdout=io.BytesIO(frames.tobytes()))
+    encoder = SimpleNamespace(stdin=io.BytesIO())
+    processor = SimpleNamespace(process_frame=render, torch_device="cpu")
+    assert app._pump_frames(decoder, encoder, info, processor, None, 7, None, None, None, planar) == (7, False)
+    assert encoder.stdin.getvalue() == expected
+
+
 def test_decode_timeout_racing_with_eof_keeps_last_frame(monkeypatch):
     class TimedOutOnce(queue.Queue):
         timed_out = False
@@ -593,6 +851,86 @@ def test_drain_cannot_deadlock_or_grow_unbounded():
     assert len(str(exc.value)) < 66000 and p.returncode == 3 and p.stderr.closed
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_decoder_format_guard_survives_split_and_evicted_markers(restart):
+    marker = video_io._GRAPH_MARKER
+    data = b"x" * (4096 - 7) + marker + (marker if restart else b"") + b"z" * 100000
+    decoder = SimpleNamespace(stderr=io.BytesIO(data), _watch_decoder=True)
+    video_io.start_stderr_drain(decoder)
+    decoder._stderr_drain_thread.join(timeout=5)
+    assert not decoder._stderr_drain_thread.is_alive()
+    assert marker not in b"".join(decoder._stderr_drain_chunks)
+    if restart:
+        with pytest.raises(RuntimeError, match="format changed"):
+            video_io.check_decoder_format(decoder)
+    else:
+        video_io.check_decoder_format(decoder)
+
+
+@pytest.mark.parametrize("chroma", [b"center", b"left"])
+def test_showinfo_tracks_only_frame_properties_and_drops_verbose_logs(chroma):
+    prefix = b"[showinfo@sdr2hdr @ 00001] [info] "
+    lines = [
+        b"[info] Title: private input metadata\n",
+        prefix + b"n: 0 pts: 0 fmt:yuv420p cl:left sar:1/1 s:96x64 i:P iskey:1 type:I\n",
+        prefix + b"color_range:tv color_space:bt709 color_primaries:bt709 color_trc:bt709\n",
+        prefix + b"n: 1 pts: 2 fmt:yuv420p cl:" + chroma + b" sar:1/1 s:96x64 i:P iskey:0 type:B\n",
+        prefix + b"color_range:tv color_space:bt709 color_primaries:bt709 color_trc:bt709\n",
+        b"[error] useful diagnostic\n",
+        prefix + b"User Data=" + b"00" * 100000 + b"\n",
+    ]
+    decoder = SimpleNamespace(stderr=io.BytesIO(b"".join(lines)), _watch_decoder=True, _log_frames=True)
+    video_io.start_stderr_drain(decoder)
+    decoder._stderr_drain_thread.join(timeout=5)
+    assert not decoder._stderr_drain_thread.is_alive()
+    assert b"".join(decoder._stderr_drain_chunks) == b"[error] useful diagnostic\n"
+    if chroma == b"left":
+        video_io.check_decoder_format(decoder)
+    else:
+        with pytest.raises(RuntimeError, match="format changed"):
+            video_io.check_decoder_format(decoder)
+
+
+@pytest.mark.parametrize("failure", [None, "restart", "dts"])
+def test_decoder_ignores_log_lookalikes_in_metadata(failure):
+    marker = video_io._GRAPH_MARKER
+    diagnostic = b"non monotonically increasing dts" if failure == "dts" else marker
+    error = b"[rawvideo @ 0xabc] [error] example diagnostic: " + diagnostic + b"\n"
+    lines = [
+        b"[info] Input #0, matroska, from '" + marker + b".mkv':\n",
+        b"[info]   title: [error] non monotonically increasing dts\n",
+        b"             : [fatal] private metadata\n",
+        b"[info]   title: [showinfo@sdr2hdr @ 00001] [info] n: 0 fmt:gray\n",
+        b"[info]".ljust(4096) + marker + b"\n",
+        b"[info]".ljust(4096) + b"[panic] private metadata\n",
+        b"[showinfo@sdr2hdr @ 00001] [info] n: 0 fmt:yuv420p\n",
+        marker + b"\r\n",
+        error,
+    ]
+    if failure == "restart":
+        lines.append(marker + b"\n")
+    decoder = SimpleNamespace(stderr=io.BytesIO(b"".join(lines)), _watch_decoder=True, _log_frames=True)
+    video_io.start_stderr_drain(decoder)
+    decoder._stderr_drain_thread.join(timeout=5)
+    assert not decoder._stderr_drain_thread.is_alive()
+    assert b"".join(decoder._stderr_drain_chunks) == error
+    if failure:
+        with pytest.raises(RuntimeError, match="format changed"):
+            video_io.check_decoder_format(decoder)
+    else:
+        video_io.check_decoder_format(decoder)
+
+
+@ffmpeg
+def test_decoder_accepts_marker_text_in_filename_and_title(tmp_path):
+    marker = video_io._GRAPH_MARKER.decode("ascii")
+    src, out = tmp_path / f"検証 {marker}.mkv", tmp_path / "out.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=s=96x64:r=25:d=0.24", "-c:v", "libx264",
+        "-metadata", f"title=[error] {marker}", src)
+    assert run_conversion(_request(src, out)).processed_frames == 6
+    assert video_io.has_expected_hdr_metadata(str(out))
+
+
 @pytest.mark.parametrize("fps,irregular,expected", [(24.0, False, 24), (24.0, True, None), (24.00375, False, None)])
 def test_estimated_fps_corrected_only_with_consistent_timestamps(monkeypatch, fps, irregular, expected):
     rate = Fraction(19203, 800)
@@ -632,6 +970,35 @@ def test_decoded_light_level_mode_matches_all_presentation_frames(video, tmp_pat
     assert measure_decoded_light_levels(out, 8, lambda: True) is None
     with pytest.raises(RuntimeError, match="expected 9"):
         measure_decoded_light_levels(out, 9, lambda: False)
+
+
+@pytest.mark.parametrize("bad_read", [False, True])
+def test_light_level_scan_stops_blocked_reader_or_propagates_error(monkeypatch, bad_read):
+    info = video_io.VideoInfo(32, 16, 24, 1, "yuv420p10le", None, None,
+                              color_transfer="smpte2084", color_space="bt2020nc")
+    started = threading.Event()
+    released = threading.Event()
+
+    def read(process, frame):
+        started.set()
+        if bad_read:
+            raise TimeoutError("read failed")
+        assert released.wait(3), "Reader was joined before stopping the child"
+        return False
+
+    monkeypatch.setattr(hdr10, "ffprobe_video", lambda _: info)
+    monkeypatch.setattr(hdr10, "supports_maxrgb_filter", lambda: True)
+    monkeypatch.setattr(hdr10, "open_maxrgb_decoder", lambda *_: object())
+    monkeypatch.setattr(hdr10, "start_stderr_drain", lambda _: None)
+    monkeypatch.setattr(hdr10, "read_frame_into", read)
+    monkeypatch.setattr(hdr10, "abort_process", lambda _: released.set())
+    if bad_read:
+        with pytest.raises(TimeoutError, match="read failed"):
+            hdr10.measure_decoded_light_levels(Path("test.mp4"), 1, lambda: False)
+    else:
+        assert hdr10.measure_decoded_light_levels(Path("test.mp4"), 1, started.is_set) is None
+    assert started.is_set() and released.is_set()
+    assert not any(t.name.startswith("sdr2hdr-scan") for t in threading.enumerate())
 
 
 @ffmpeg

@@ -53,7 +53,7 @@ class FrameGraph:
         state = processor.state
         fields = [(processor, "_light_levels_t")]
         fields.extend((state, name) for name in (
-            "prev_scene_t", "prev_rgb_mean_t", "exposure_t", "prev_gain_small_t", "scene_boost_t",
+            "prev_scene_t", "prev_rgb_grid_t", "exposure_t", "prev_gain_small_t", "scene_boost_t",
         ))
         previous = [(owner, key, getattr(owner, key)) for owner, key in fields]
         try:

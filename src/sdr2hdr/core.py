@@ -16,6 +16,7 @@ from sdr2hdr.color import (
     fit_rec2020,
     infer_sdr_eotf,
     linear_to_pq,
+    pack_cpu_yuv420p10,
     rgb_matrix,
     yuv420p10_planes,
 )
@@ -134,12 +135,12 @@ class TemporalState:
         self.exposure_gain: float = 1.0
         self.prev_luma_small: np.ndarray | None = None
         self.prev_chroma_small: np.ndarray | None = None
-        self.prev_rgb_mean: np.ndarray | None = None
+        self.prev_rgb_grid: np.ndarray | None = None
         self.scene_highlight_boost: float | None = None
         self.prev_gain_small: np.ndarray | None = None
         self.prev_gain_small_t: torch.Tensor | None = None
         self.prev_scene_t: torch.Tensor | None = None
-        self.prev_rgb_mean_t: torch.Tensor | None = None
+        self.prev_rgb_grid_t: torch.Tensor | None = None
         self.exposure_t: torch.Tensor | None = None
         self.scene_boost_t: torch.Tensor | None = None
 
@@ -150,7 +151,7 @@ class TemporalState:
         self.exposure_gain = np.clip(0.22 / max(luma_mean, 1e-4), 0.85, 1.35)
         self.scene_highlight_boost = None
         self.prev_gain_small = None
-        self.prev_rgb_mean = self.prev_rgb_mean_t = None
+        self.prev_rgb_grid = self.prev_rgb_grid_t = None
         self.prev_gain_small_t = self.prev_scene_t = self.exposure_t = self.scene_boost_t = None
         return float(self.exposure_gain)
 
@@ -172,11 +173,12 @@ class TemporalState:
     ) -> tuple[float, bool]:
         target = float(np.clip(0.22 / max(luma_mean, 1e-4), 0.85, 1.35))
         scene_cut = self.scene_change_score(luma_small, chroma_small) >= scene_cut_threshold
-        if rgb_mean is not None and self.prev_rgb_mean is not None:
-            # Equally bright and equally saturated colours can have opposite
-            # hues. The spread of the signed RGB change ignores neutral shifts.
-            scene_cut |= float(np.ptp(rgb_mean - self.prev_rgb_mean)) * 0.3 >= scene_cut_threshold
-        self.prev_rgb_mean = rgb_mean
+        if rgb_mean is not None and self.prev_rgb_grid is not None:
+            # Take the spread of signed RGB changes in each spatial bin
+            # before averaging. Opposing hue shifts would otherwise cancel.
+            shift = np.ptp(rgb_mean - self.prev_rgb_grid, axis=-1)
+            scene_cut |= float(np.mean(shift)) * 0.3 >= scene_cut_threshold
+        self.prev_rgb_grid = rgb_mean
         if self.prev_luma_mean is None or scene_cut:
             self.exposure_gain = target
         else:
@@ -212,11 +214,20 @@ def downsample_map(image: np.ndarray, size: int = 32) -> np.ndarray:
     # Match torch adaptive average pooling: each bin includes pixels between
     # floor(i*n/size) and ceil((i+1)*n/size). INTER_AREA uses fractional
     # weights instead, which made moving edges trigger different exposure maps.
-    height, width = image.shape
+    height, width = image.shape[:2]
     if not (height % size or width % size):
         return cv2.resize(image, (size, size), interpolation=cv2.INTER_AREA)
     indices = np.arange(size)
     x0, x1 = indices * width // size, ((indices + 1) * width + size - 1) // size
+    if image.ndim == 3:
+        # Sum complete row bands first. A full RGB integral would require
+        # another 190 MiB of float64 storage for a single UHD picture.
+        y0, y1 = indices * height // size, ((indices + 1) * height + size - 1) // size
+        bands = np.concatenate([cv2.reduce(image[a:b], 0, cv2.REDUCE_AVG, dtype=cv2.CV_64F)
+                                for a, b in zip(y0, y1)])
+        integral = cv2.integral(bands, sdepth=cv2.CV_64F)
+        sums = np.diff(integral[:, x1] - integral[:, x0], axis=0)
+        return (sums / (x1 - x0)[None, :, None]).astype(np.float32)
     rows = indices[:, None]
     y0, y1 = rows * height // size, ((rows + 1) * height + size - 1) // size
     integral = cv2.integral(image, sdepth=cv2.CV_64F)
@@ -445,6 +456,10 @@ class SDRToHDRProcessor:
 
     def _torch_downsample(self, image: torch.Tensor, size: int = 32) -> torch.Tensor:
         assert F is not None
+        if image.ndim == 3:
+            if self._is_mps and any(length % size for length in image.shape[:2]):
+                return torch.stack([self._torch_downsample(c, size) for c in image.unbind(-1)], -1)
+            return F.adaptive_avg_pool2d(image.permute(2, 0, 1), size).permute(1, 2, 0)
         if self._is_mps and any(length % size for length in image.shape):
             # MPS adaptive pooling requires divisible sizes on some builds.
             # Keep every pixel in each pooling bin, including moving thin lines.
@@ -546,10 +561,11 @@ class SDRToHDRProcessor:
         return torch.clamp(relight * (1.0 - shadow) + capped * shadow, 0.0, 4.0)
 
     def _torch_scene(
-        self, luma: torch.Tensor, chroma: torch.Tensor, rgb_mean: torch.Tensor,
+        self, luma: torch.Tensor, chroma: torch.Tensor, linear: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Keep scene statistics, cut detection and exposure on the compute device."""
-        scene = torch.stack((self._torch_downsample(luma), self._torch_downsample(chroma)))
+        rgb_grid = self._torch_downsample(linear)
+        scene = torch.stack((self._torch_compute_luma(rgb_grid), self._torch_downsample(chroma)))
         target = (0.22 / luma.mean().clamp_min(1e-4)).clamp(0.85, 1.35)
         state = self.state
         if state.prev_scene_t is None:
@@ -559,15 +575,17 @@ class SDRToHDRProcessor:
             diff = (scene - state.prev_scene_t).abs()
             score = diff[0] * 0.7 + diff[1] * 0.3
             cut = score.mean() >= self.config.scene_cut_threshold
-            if state.prev_rgb_mean_t is not None:
-                shift = rgb_mean - state.prev_rgb_mean_t
-                cut = cut | ((shift.amax() - shift.amin()) * 0.3 >= self.config.scene_cut_threshold)
+            if state.prev_rgb_grid_t is not None:
+                shift = rgb_grid - state.prev_rgb_grid_t
+                hue = shift.amax(dim=-1) - shift.amin(dim=-1)
+                cut = cut | (hue.mean() * 0.3 >= self.config.scene_cut_threshold)
+                score = torch.maximum(score, hue * 0.3)
             motion = (score * 10.0).clamp(0.0, 1.0)
         if state.exposure_t is not None:
             smooth = min(max(self.config.scene_smoothing, 0.0), 0.99)
             target = torch.where(cut, target, state.exposure_t * smooth + target * (1.0 - smooth))
         state.prev_scene_t = scene
-        state.prev_rgb_mean_t = rgb_mean
+        state.prev_rgb_grid_t = rgb_grid
         state.exposure_t = target
         return target, cut, motion, scene[0]
 
@@ -754,6 +772,35 @@ class SDRToHDRProcessor:
         gain = self._torch_gain_map(frame_rgb_t, original)
         return self._finish_torch(original, gain)
 
+    def _torch_masks(self, frame_linear_t, luma_unit, chroma, maximum, blur):
+        vertical = self._get_sky_gradient(frame_linear_t.shape[0])
+        if self.cuda_packer is not None:
+            masks = self.cuda_packer.masks(frame_linear_t, luma_unit, chroma, maximum, blur, vertical,
+                                           self.config.shadow_noise_floor)
+            if masks is not None:
+                return masks
+        skin_mask = self._torch_skin_mask(frame_linear_t)
+        residual = torch.abs(luma_unit - blur)
+        noise_mask = torch.clamp(residual / torch.clamp(luma_unit + 0.05, min=0.05) * 6.0, 0.0, 1.0)
+        noise_mask = noise_mask * torch.clamp(
+            (self.config.shadow_noise_floor - luma_unit) / max(self.config.shadow_noise_floor, 1e-4),
+            0.0,
+            1.0,
+        )
+        neutral = 1.0 - torch.clamp(chroma / torch.clamp(luma_unit, min=1e-4), 0.0, 1.0)
+        specular_mask = torch.clamp(torch.clamp((luma_unit - 0.58) / 0.42, 0.0, 1.0) * (0.45 + 0.55 * neutral), 0.0, 1.0)
+        r = frame_linear_t[..., 0]
+        g = frame_linear_t[..., 1]
+        b = frame_linear_t[..., 2]
+        blue = ((b > g) & (g > r))
+        hue_strength = torch.clamp((b - r) * 2.4, 0.0, 1.0)
+        sky_mask = blue * hue_strength * vertical
+        clipped_white_mask = self._torch_clipped_white_mask(luma_unit, neutral, residual)
+        high_chroma_mask = self._torch_high_chroma_mask(maximum, chroma, luma_unit)
+        memory_color_mask = self._torch_memory_color_mask(frame_linear_t, luma_unit)
+        return (skin_mask, noise_mask, specular_mask, sky_mask, clipped_white_mask,
+                high_chroma_mask, memory_color_mask)
+
     def _torch_gain_map(self, frame_rgb_t: torch.Tensor, original: torch.Tensor) -> torch.Tensor:
         # Keep analysis intermediates local. Release them before full-size
         # gamut conversion, PQ encoding and chroma reconstruction.
@@ -773,11 +820,10 @@ class SDRToHDRProcessor:
         luma_unit = self._torch_compute_luma(frame_linear_t).clamp_(0.0, 1.0)
         maximum = frame_linear_t.amax(dim=2)
         chroma = maximum - frame_linear_t.amin(dim=2)
-        exposure, scene_cut, motion, small = self._torch_scene(luma_unit, chroma, frame_linear_t.mean(dim=(0, 1)))
+        exposure, scene_cut, motion, small = self._torch_scene(luma_unit, chroma, frame_linear_t)
 
         if isinstance(self.enhancer, HeuristicEnhancer) or self.config.ai_strength == 0.0:
             maps_expansion, maps_contrast, maps_protection = heuristic_maps_torch(luma_unit, chroma)
-            skin_mask = self._torch_skin_mask(frame_linear_t)
         elif isinstance(self.enhancer, TorchMapEnhancer):
             maps_expansion, maps_contrast, maps_protection = self.enhancer.estimate_torch(
                 frame_linear_t, strength=self.config.ai_strength, analysis=(luma_unit, chroma)
@@ -786,14 +832,12 @@ class SDRToHDRProcessor:
                 maps_expansion = maps_expansion.to(frame_linear_t.device)
                 maps_contrast = maps_contrast.to(frame_linear_t.device)
                 maps_protection = maps_protection.to(frame_linear_t.device)
-            skin_mask = self._torch_skin_mask(frame_linear_t)
         else:
             frame_linear_np = frame_linear_t.cpu().numpy()
             maps = self.enhancer.estimate(frame_linear_np)
             maps_expansion = torch.from_numpy(maps.expansion).to(self.torch_device, dtype=torch.float32)
             maps_contrast = torch.from_numpy(maps.contrast).to(self.torch_device, dtype=torch.float32)
             maps_protection = torch.from_numpy(maps.protection).to(self.torch_device, dtype=torch.float32)
-            skin_mask = torch.from_numpy(estimate_skin_mask(frame_linear_np)).to(self.torch_device, dtype=torch.float32)
 
         # Keep masks in float32 so thresholds and low light behavior agree
         # with CPU. Only the explicitly selected model may use reduced precision.
@@ -803,25 +847,8 @@ class SDRToHDRProcessor:
             else self._torch_subtitle_mask(frame_rgb_t, luma_unit)
         )
         blur = self._torch_blur(luma_unit, 5)
-        residual = torch.abs(luma_unit - blur)
-        noise_mask = torch.clamp(residual / torch.clamp(luma_unit + 0.05, min=0.05) * 6.0, 0.0, 1.0)
-        noise_mask = noise_mask * torch.clamp(
-            (self.config.shadow_noise_floor - luma_unit) / max(self.config.shadow_noise_floor, 1e-4),
-            0.0,
-            1.0,
-        )
-        neutral = 1.0 - torch.clamp(chroma / torch.clamp(luma_unit, min=1e-4), 0.0, 1.0)
-        specular_mask = torch.clamp(torch.clamp((luma_unit - 0.58) / 0.42, 0.0, 1.0) * (0.45 + 0.55 * neutral), 0.0, 1.0)
-        r = frame_linear_t[..., 0]
-        g = frame_linear_t[..., 1]
-        b = frame_linear_t[..., 2]
-        blue = ((b > g) & (g > r))
-        hue_strength = torch.clamp((b - r) * 2.4, 0.0, 1.0)
-        vertical = self._get_sky_gradient(frame_linear_t.shape[0])
-        sky_mask = blue * hue_strength * vertical
-        clipped_white_mask = self._torch_clipped_white_mask(luma_unit, neutral, residual)
-        high_chroma_mask = self._torch_high_chroma_mask(maximum, chroma, luma_unit)
-        memory_color_mask = self._torch_memory_color_mask(frame_linear_t, luma_unit)
+        (skin_mask, noise_mask, specular_mask, sky_mask, clipped_white_mask,
+         high_chroma_mask, memory_color_mask) = self._torch_masks(frame_linear_t, luma_unit, chroma, maximum, blur)
 
         highlight_mask = torch.clamp(specular_mask * 0.75 + sky_mask * 0.35 + maps_expansion * 0.25, 0.0, 1.0)
         highlight_mask = highlight_mask * (1.0 - clipped_white_mask * self.config.clipped_white_protection)
@@ -891,7 +918,9 @@ class SDRToHDRProcessor:
             return self.cuda_packer(frame, self._torch_noise(frame))
         pq = self._torch_linear_to_pq(frame)
         if self.config.output_yuv420:
-            planes = yuv420p10_planes(pq, self._torch_noise(pq), compensate=True)
+            if self.torch_device == "cpu":
+                return pack_cpu_yuv420p10(pq, self._torch_noise(pq), self.config.peak_nits)
+            planes = yuv420p10_planes(pq, self._torch_noise(pq), compensate=True, peak_nits=self.config.peak_nits)
             quantized = torch.cat([plane.reshape(-1) for plane in planes]).view(-1, frame.shape[1])
         else:
             quantized = self._torch_apply_dither(pq).mul_(65535.0).round_().clamp_(0, 65535)
@@ -935,15 +964,19 @@ class SDRToHDRProcessor:
             work = np.clip(cv2.transform(work, self._to_709), 0.0, 1.0)
         luma = np.clip(compute_luma(work), 0.0, 1.0)
         chroma = compute_chroma(work)
-        small = downsample_map(luma)
+        rgb_grid = downsample_map(work)
+        small = compute_luma(rgb_grid)
         chroma_small = downsample_map(chroma)
         motion = None
         if self.state.prev_luma_small is not None:
             motion = np.clip(7.0 * np.abs(small - self.state.prev_luma_small)
                              + 3.0 * np.abs(chroma_small - self.state.prev_chroma_small), 0.0, 1.0)
+            if self.state.prev_rgb_grid is not None:
+                hue = np.ptp(rgb_grid - self.state.prev_rgb_grid, axis=-1)
+                motion = np.maximum(motion, np.minimum(3.0 * hue, 1.0))
         exposure, scene_cut = self.state.update(
             float(luma.mean()), self.config.scene_smoothing, small, chroma_small, self.config.scene_cut_threshold,
-            rgb_mean=np.asarray(cv2.mean(work)[:3], dtype=np.float32),
+            rgb_mean=rgb_grid,
         )
 
         if self.config.ai_strength == 0.0 or type(self.enhancer) is HeuristicEnhancer:
@@ -1002,8 +1035,7 @@ class SDRToHDRProcessor:
         pq = linear_to_pq(frame, self.config.peak_nits, self.config.diffuse_white_nits)
         if self.config.output_yuv420:
             noise = self._noise(*pq.shape[:2]) if self.config.dither_strength > 0 else None
-            planes = yuv420p10_planes(pq, noise, compensate=True)
-            return np.concatenate([plane.ravel() for plane in planes]).reshape(-1, pq.shape[1]).astype("<u2")
+            return pack_cpu_yuv420p10(pq, noise, self.config.peak_nits)
         pq = self._apply_dither_np(pq)
         np.rint(pq * 65535.0, out=pq)
         return np.clip(pq, 0, 65535, out=pq).astype(np.uint16)

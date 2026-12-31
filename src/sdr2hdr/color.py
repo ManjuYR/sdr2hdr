@@ -105,10 +105,23 @@ def _decode_lut(eotf: str, levels: int) -> np.ndarray:
     raise ValueError(f"Unsupported input EOTF: {eotf}")
 
 
+@lru_cache(maxsize=1)
+def _supports_lut16() -> bool:
+    # Older supported OpenCV versions accept only 256-entry tables.
+    codes = np.array([[0, 256, 65535]], dtype=np.uint16)
+    try:
+        return np.array_equal(cv2.LUT(codes, np.arange(65536, dtype=np.float32)), codes)
+    except cv2.error:
+        return False
+
+
 def decode_bgr(frame: np.ndarray, eotf: str) -> np.ndarray:
     if frame.dtype == np.uint8:
         return cv2.LUT(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), _decode_lut(eotf, 256))
-    return _decode_lut(eotf, 65536)[frame[..., ::-1]]
+    table = _decode_lut(eotf, 65536)
+    if frame.dtype == np.uint16 and _supports_lut16():
+        return cv2.LUT(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), table)
+    return table[frame[..., ::-1]]
 
 
 def linear_to_pq(frame: np.ndarray, peak_nits: float, diffuse_white_nits: float | None = None) -> np.ndarray:
@@ -165,30 +178,57 @@ def _expand_left(plane):
     return result
 
 
-def _compensated_chroma(y, blue, red):
+@lru_cache(maxsize=32)
+def chroma_ceiling(peak_nits: float) -> float:
+    # Allow small excursions (about 24 luma codes). A hard clip at the
+    # nominal peak darkens antialiased white edges on saturated backgrounds.
+    return float(linear_to_pq(np.array(1.0), peak_nits)) + 0.0275
+
+
+def _compensated_chroma(y, blue, red, ceiling):
     """Reduce colour leakage across bright edges in non-constant-luminance PQ.
 
     Numerical design choices below are for the 4:4:4 -> 4:2:0 approximation,
     independent of the normative PQ curve, matrix and quantization ranges.
     """
     use_numpy = isinstance(y, np.ndarray)
-    exp = np.exp if use_numpy else lambda a: a.exp()
-    log = np.log if use_numpy else lambda a: a.log()
-    # A 0.18 increase in PQ luma roughly doubles the weight. A stronger
-    # bias removes more peak excursions but loses dark-side edge saturation.
-    weights = exp(y * (5.5 * math.log(2.0)))
+    # Use a mild overall brightness bias. Handle large peak excursions
+    # separately so dark-side colours keep more of their saturation.
+    exponent = y * (4.5 * math.log(2.0))
+    weights = np.exp(exponent) if use_numpy else exponent.exp()
     denominator = _chroma_420(weights)
 
-    def reduce(plane):
-        def sample(src):
-            return _chroma_420(src * weights) / denominator
+    def sample(src):
+        return _chroma_420(src * weights) / denominator
 
+    def reduce(plane):
         low = sample(plane)
-        # One residual step counteracts colour blur introduced by a player
-        # reconstructing left-sited chroma. Bound it to avoid ringing.
         return low + (low - sample(_expand_left(low))).clip(-0.03, 0.03)
 
     cb, cr = reduce(blue), reduce(red)
+    # Estimate how much chroma would spill into a bright neighbour. Feed
+    # the excess back to its 4:2:0 site, along the existing chroma vector
+    # so the correction cannot reverse hue or darken a white edge directly.
+    kr, kg, kb = REC2020_LUMA
+
+    def max_offset(db, dr):
+        dg = -(kb * db + kr * dr) / kg
+        return np.maximum(np.maximum(db, dr), dg) if use_numpy else db.maximum(dr).maximum(dg)
+
+    maximum = max_offset(_expand_left(cb), _expand_left(cr)).clip(1e-5, None)
+    spill = (y + maximum - ceiling).clip(0, None) / maximum
+    # A shared site can itself carry a saturated colour (e.g. a blue
+    # background under green text). Fade the correction over 1/32 PQ
+    # above a local channel-to-luma offset of 0.18 to preserve that colour.
+    strength = (1 + (0.18 - max_offset(cb, cr)) * 32).clip(0, 1)
+    scale = 1 - (2 * sample(spill) * strength).clip(0, 1)
+    return cb * scale, cr * scale
+
+
+def _compensated_luma(y, blue, red, cb, cr):
+    use_numpy = isinstance(y, np.ndarray)
+    exp = np.exp if use_numpy else lambda a: a.exp()
+    log = np.log if use_numpy else lambda a: a.log()
     kr, kg, kb = REC2020_LUMA
 
     def light(db, dr):
@@ -198,12 +238,13 @@ def _compensated_chroma(y, blue, red):
         return kb * exp(10 * db) + kr * exp(10 * dr) + kg * exp(10 * dg)
 
     before = light(blue, red)
-    after = light(_expand_left(cb), _expand_left(cr))
-    y = y + log(before / after).clip(-1, 1) * 0.1
-    return y, cb, cr
+    # Predict the signal that a player will actually see after rounding.
+    after = light(_expand_left((cb - 512) * ((1 - kb) / 448)),
+                  _expand_left((cr - 512) * ((1 - kr) / 448)))
+    return y + log(before / after).clip(-1, 1) * 0.1
 
 
-def yuv420p10_planes(pq_rgb, noise=None, *, compensate=False):
+def yuv420p10_planes(pq_rgb, noise=None, *, compensate=False, peak_nits=10000.0):
     """BT.2100 non-constant luminance Y'CbCr, limited-range 10-bit code values.
 
     Accept HWC arrays or tensors. Quantize once, after chroma filtering. The
@@ -214,12 +255,47 @@ def yuv420p10_planes(pq_rgb, noise=None, *, compensate=False):
     kr, kg, kb = REC2020_LUMA
     r, g, b = pq_rgb[..., 0], pq_rgb[..., 1], pq_rgb[..., 2]
     y = kr * r + kg * g + kb * b
+    blue, red = b - y, r - y
     if compensate:
-        y, cb, cr = _compensated_chroma(y, b - y, r - y)
+        cb, cr = _compensated_chroma(y, blue, red, chroma_ceiling(peak_nits))
     else:
-        cb, cr = _chroma_420(b - y), _chroma_420(r - y)
-    cb = 512.0 + (448.0 / (1.0 - kb)) * cb
-    cr = 512.0 + (448.0 / (1.0 - kr)) * cr
+        cb, cr = _chroma_420(blue), _chroma_420(red)
+    cb = (512.0 + (448.0 / (1.0 - kb)) * cb).clip(64, 960).round()
+    cr = (512.0 + (448.0 / (1.0 - kr)) * cr).clip(64, 960).round()
+    if compensate:
+        y = _compensated_luma(y, blue, red, cb, cr)
     if noise is not None:
         y += noise[..., 0] * (y * 1023.0).clip(0.0, 1.0)
-    return (64.0 + 876.0 * y).clip(64, 940).round(), cb.clip(64, 960).round(), cr.clip(64, 960).round()
+    return (64.0 + 876.0 * y).clip(64, 940).round(), cb, cr
+
+
+def pack_cpu_yuv420p10(pq_rgb, noise, peak_nits):
+    """Pack CPU pictures in row bands so intermediate float planes stay small."""
+    h, w = pq_rgb.shape[:2]
+    if not h or not w or h % 2 or w % 2:
+        raise ValueError("4:2:0 requires positive even dimensions")
+    if isinstance(pq_rgb, np.ndarray):
+        out = np.empty((h * 3 // 2, w), dtype="<u2")
+        pixels = 512 * 1024
+    else:
+        import torch
+
+        out = pq_rgb.new_empty((h * 3 // 2, w), dtype=getattr(torch, "uint16", torch.float32))
+        # Larger bands amortize scheduling across torch's CPU thread pool.
+        pixels = 2 * 1024 * 1024
+    cb, cr = out[h:].reshape(2, h // 2, w // 2)
+    step = 2 * max(1, pixels // (2 * w))
+    # Each reconstruction (residual, peak protection, luma compensation)
+    # reaches one more chroma row. Keep three row pairs on either side and
+    # write only the centre, including the matching rows of the full dither.
+    for first in range(0, h, step):
+        last = min(first + step, h)
+        lo, hi = max(first - 6, 0), min(last + 6, h)
+        y, u, v = yuv420p10_planes(
+            pq_rgb[lo:hi], None if noise is None else noise[lo:hi], compensate=True, peak_nits=peak_nits,
+        )
+        start, end = first - lo, last - lo
+        out[first:last] = y[start:end]
+        cb[first // 2:last // 2] = u[start // 2:end // 2]
+        cr[first // 2:last // 2] = v[start // 2:end // 2]
+    return out

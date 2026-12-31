@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from scripts import check_signal
 from sdr2hdr.ai import TorchMapEnhancer
 from sdr2hdr.app import ConversionRequest, build_request_config
 from sdr2hdr.color import (
@@ -16,12 +17,64 @@ from sdr2hdr.color import (
     fit_rec2020,
     infer_sdr_eotf,
     linear_to_pq,
+    pack_cpu_yuv420p10,
     pq_to_nits,
     rgb_matrix,
     yuv420p10_planes,
 )
 from sdr2hdr.core import ProcessorConfig, SDRToHDRProcessor
 from sdr2hdr.masks import compute_luma
+
+
+def test_signal_chart_rejects_wrong_metadata_and_measures_hue():
+    info = dict(width=768, height=384, codec_name="hevc", profile="Main 10", pix_fmt="yuv420p10le",
+                color_transfer="smpte2084", color_space="bt2020nc", color_primaries="bt2020",
+                color_range="tv", chroma_location="left", avg_frame_rate="24/1")
+    check_signal.check_stream(info)
+    for key, value in (("color_range", "pc"), ("chroma_location", "center"), ("profile", "Main"),
+                       ("avg_frame_rate", "0/0"), ("avg_frame_rate", "25/1")):
+        with pytest.raises(ValueError):
+            check_signal.check_stream({**info, key: value})
+    target = (check_signal.COLOURS / 255.0) ** 2.4 @ check_signal.MAT.T * 203
+    assert check_signal.chart_chroma(target, target) == pytest.approx((0, 1))
+    assert check_signal.chart_chroma(target[..., ::-1], target)[0] > 30
+    with pytest.raises(ValueError, match="chroma"):
+        check_signal.chart_chroma(target * 0, target)
+
+
+@pytest.mark.parametrize("width", [512, 2048])
+def test_cpu_colour_bands_match_whole_image_at_bright_edges(width):
+    # Both CPU paths split at row 1024 here, leaving six rows at the end.
+    rng = np.random.default_rng(17)
+    pq = rng.random((1030, width, 3), dtype=np.float32) * 0.729
+    pq[1020:1029:2, ::3] = (0.05, 0.12, 0.71)
+    pq[1021:1030:2, 1::3] = 0.729
+    dither = (rng.random((1030, width, 1), dtype=np.float32) - 0.5) / 1023
+    if width == 2048:
+        pq, dither = torch.from_numpy(pq), torch.from_numpy(dither)
+    yuv = yuv420p10_planes(pq, dither, compensate=True, peak_nits=800)
+    expected = np.concatenate([np.asarray(plane).ravel() for plane in yuv]).astype("<u2")
+    actual = np.asarray(pack_cpu_yuv420p10(pq, dither, 800))
+    assert actual.shape == (1545, width)
+    np.testing.assert_array_equal(actual.ravel(), expected)
+
+
+@pytest.mark.parametrize("override", [0.0, 0.1, 2.0])
+@pytest.mark.parametrize("backend", ["numpy", "torch-cpu"])
+def test_manual_highlight_strength_is_not_clamped_to_the_adaptive_range(override, backend):
+    request = ConversionRequest("in", "out", hdr_style="natural", highlight_boost=override,
+                                backend=backend, ai_strength=0)
+    cfg, *_ = build_request_config(request)
+    assert not cfg.adaptive_highlight
+    assert cfg.highlight_boost == pytest.approx(override * .95)
+    processor = SDRToHDRProcessor(cfg)
+    frame = np.full((48, 80, 3), 96, dtype=np.uint8)
+    frame[20:28, 36:44] = 224
+    processor.process_frame(frame)
+    assert processor.state.scene_highlight_boost is None
+    assert processor.state.scene_boost_t is None
+    request.highlight_boost = None
+    assert build_request_config(request)[0].adaptive_highlight
 
 
 def test_display_p3_gamut_mapping_preserves_luminance_and_chroma_direction():
@@ -61,6 +114,18 @@ def test_tagged_eotfs_match_on_numpy_and_torch(tag, power):
     expected = (bgr[..., ::-1] / 255.0) ** power
     np.testing.assert_allclose(decode_bgr(bgr, eotf), expected, atol=1e-7)
     np.testing.assert_allclose(p._torch_decode_to_linear(p._tensor_from_bgr(bgr)).numpy(), expected, atol=1e-7)
+
+
+def test_decode_16bit_table_and_legacy_opencv_match_for_every_code(monkeypatch):
+    from sdr2hdr import color
+
+    codes = np.arange(65536, dtype=np.uint16).reshape(256, 256)
+    frame = np.stack((codes, codes.T, codes[::-1]), axis=-1)[:, ::-1]
+    native = decode_bgr(frame, "bt1886")
+    monkeypatch.setattr(color, "_supports_lut16", lambda: False)
+    legacy = decode_bgr(frame, "bt1886")
+    np.testing.assert_array_equal(native, legacy)
+    np.testing.assert_allclose(legacy, (frame[..., ::-1] / 65535) ** 2.4, atol=2e-7)
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch-cpu"])
@@ -238,8 +303,10 @@ def test_external_model_keeps_its_weight_layout(tmp_path, layout):
 
 
 @pytest.mark.parametrize("tone,y,spread", [("vivid", 0.45, 0.38), ("reference", 0.58, 0.32)])
-@pytest.mark.parametrize("backend", ["numpy", "torch-cpu"])
-def test_isoluminant_colour_cut_drops_old_gain(tone, y, spread, backend):
+@pytest.mark.parametrize("backend", ["numpy", "torch-cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+@pytest.mark.parametrize("swap", [False, True])
+def test_isoluminant_colour_cut_drops_old_gain(tone, y, spread, backend, swap):
     def create(colour):
         # Use opposite hue directions with the same Rec.709 Y and max-min.
         k = np.array(colour, np.float32)
@@ -253,10 +320,28 @@ def test_isoluminant_colour_cut_drops_old_gain(tone, y, spread, backend):
     cfg = build_request_config(ConversionRequest("a", "b", backend=backend, input_eotf="linear",
                                                 tone=tone, ai_strength=0))[0]
     first, second = create([1.0, 0.45, 0.0]), create([0.0, 0.7, 1.0])
+    if swap:
+        # The two global RGB means are now identical. A cut is still
+        # necessary even though luma and chroma spread did not change.
+        a, b = first[:, :96], second[:, :96]
+        first, second = np.hstack([a, b]), np.hstack([b, a])
     sequence = SDRToHDRProcessor(cfg)
     sequence.process_frame(first)
     expected = SDRToHDRProcessor(cfg).process_frame(second)
     np.testing.assert_array_equal(sequence.process_frame(second), expected)
+
+
+@pytest.mark.parametrize("shape", [(11, 19), (96, 160), (83, 139)])
+def test_scene_grid_retains_spatial_rgb_averages(shape):
+    from sdr2hdr.core import downsample_map
+
+    image = np.random.default_rng(12).random((*shape, 3), dtype=np.float32)
+    expected = torch.nn.functional.adaptive_avg_pool2d(torch.from_numpy(image).permute(2, 0, 1), 32)
+    np.testing.assert_allclose(downsample_map(image), expected.permute(1, 2, 0).numpy(), atol=5e-7)
+    processor = SDRToHDRProcessor(ProcessorConfig(backend="torch-cpu"))
+    processor.torch_device = "mps"  # exercise the fallback math on CPU
+    actual = processor._torch_downsample(torch.from_numpy(image))
+    torch.testing.assert_close(actual, expected.permute(1, 2, 0), atol=5e-6, rtol=1e-5)
 
 
 @pytest.mark.parametrize("shape", [(360, 640), (19, 31), (213, 357)])
@@ -393,6 +478,93 @@ def test_compensated_quantization_agrees_on_cpu():
                              yuv420p10_planes(torch.from_numpy(rgb), compensate=True)):
         error = np.abs(plane - tensor.numpy())
         assert error.max() <= 1 and error.mean() < 0.001
+
+
+def test_chroma_compensation_preserves_alternating_column_phase():
+    # 4:2:0 cannot resolve a one-pixel stripe pair. Changing only the x
+    # phase must not create a different flat colour inside the frame.
+    colors = np.array([[0.12, 0.16, 0.85], [0.94, 0.96, 0.92]], dtype=np.float32)
+    pq = linear_to_pq(np.tile(colors, (16, 48, 1)), 800)
+    a = yuv420p10_planes(pq, compensate=True, peak_nits=800)
+    b = yuv420p10_planes(pq[:, ::-1], compensate=True, peak_nits=800)
+    for first, second in zip(a[1:], b[1:]):
+        np.testing.assert_array_equal(first[:, 3:-3], second[:, 3:-3])
+
+
+def _decode_subsampled(frame):
+    import cv2
+
+    h, w = frame.shape[:2]
+    pq = linear_to_pq(frame @ REC709_TO_REC2020.T, 800)
+    x, y = np.meshgrid(np.arange(w, dtype=np.float32) / 2, np.arange(h, dtype=np.float32) / 2 - 0.25)
+    luma, cb, cr = yuv420p10_planes(pq, compensate=True, peak_nits=800)
+
+    def expand(plane, coefficient):
+        values = (plane - 512) * ((1 - coefficient) / 448)
+        return cv2.remap(values, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    db, dr = expand(cb, 0.0593), expand(cr, 0.2627)
+    dg = -(0.0593 * db + 0.2627 * dr) / 0.678
+    return check_signal.nits(((luma[..., None] - 64) / 876 + np.stack([dr, dg, db], axis=-1)).astype(float))
+
+
+def test_chroma_spill_near_white_does_not_dim_the_edge():
+    # Blue with a white rectangle and a one-pixel line. Measure both
+    # reconstructed MaxRGB and the linear luminance of the white pixels.
+    frame = np.zeros((64, 128, 3), np.float32)
+    frame[..., 2] = 1
+    frame[7:54, 13:96] = 1
+    frame[8:54, 102] = 1
+    decoded = _decode_subsampled(frame)
+    # The previous compensation reached 2,714 nits with 302 samples above 1,000.
+    assert decoded.max() < 2300
+    assert np.count_nonzero(decoded > 1000) < 200
+    luminance = decoded[7:54, 13:96] @ np.array([0.2627, 0.678, 0.0593])
+    assert luminance.min() > 780
+    assert decoded[20, 40].tolist() == pytest.approx([800] * 3, abs=5)
+
+
+def test_chroma_spill_correction_retains_a_narrow_saturated_stroke():
+    # A three-pixel stroke shares its chroma with bright adjacent text.
+    # Unconditionally suppressing chroma brings the blue below 150 nits.
+    frame = np.empty((40, 48, 3), np.float32)
+    frame[:] = (0.8, 0.8, 1.0)
+    frame[:, 12:15] = (0, 0, 0.75)
+    decoded = _decode_subsampled(frame)
+    assert decoded[:, 12:15, 2].min() > 260
+    target = frame @ check_signal.MAT.T * 800
+    error = (check_signal.itp(decoded) - check_signal.itp(target)) * 720
+    assert np.sqrt(np.sum(error ** 2, axis=-1).mean()) < 23
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_fused_masks_match_torch_for_packed_and_planar_storage():
+    from sdr2hdr._cuda_pack import prepare_packer
+
+    processor = SDRToHDRProcessor(ProcessorConfig(backend="cuda", output_yuv420=True, shadow_noise_floor=0.1))
+    messages = []
+    packer = prepare_packer(processor, messages.append)
+    if packer is None or packer.mask_kernel is None:
+        if not torch.__version__.startswith("2.14.") or any("unavailable" in s for s in messages):
+            pytest.skip("Optional torch 2.14/NVRTC kernels unavailable")
+        pytest.fail(str(messages))
+    generator = torch.Generator(device="cuda").manual_seed(91)
+    with torch.inference_mode():
+        rgb = torch.rand((113, 217, 3), generator=generator, device="cuda") ** 2.4
+        rgb[0] = 0
+        rgb[1:10] = 1
+        y = processor._torch_compute_luma(rgb)
+        maximum = rgb.amax(2)
+        args = (y, maximum - rgb.amin(2), maximum, processor._torch_blur(y))
+        expected = processor._torch_masks(rgb, *args)
+        gradient = processor._get_sky_gradient(len(rgb))
+        for sample in (rgb, rgb.permute(2, 0, 1).contiguous().permute(1, 2, 0)):
+            actual = packer.masks(sample, *args, gradient, 0.1)
+            assert actual is not None
+            assert torch.equal(torch.stack(expected), torch.stack(actual))
+        # A cropped view with a row pitch must take the safe PyTorch path.
+        cropped = torch.empty((113, 223, 3), device="cuda")[:, :217]
+        assert packer.masks(cropped, *args, gradient, 0.1) is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")

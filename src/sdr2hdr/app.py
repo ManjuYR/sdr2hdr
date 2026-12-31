@@ -31,6 +31,7 @@ from sdr2hdr.io import (
     NVENC_MODES,
     OUTPUT_CONTAINERS,
     abort_process,
+    check_decoder_format,
     ffprobe_audio_input,
     ffprobe_video,
     finalize_process,
@@ -240,6 +241,9 @@ def build_request_config(request: ConversionRequest) -> tuple[ProcessorConfig, s
         config.ai_strength = request.ai_strength
     if request.highlight_boost is not None:
         config.highlight_boost = request.highlight_boost
+        # The scene estimator otherwise forces even an explicit zero up
+        # to its preset minimum. Keep the style multiplier, as for detail.
+        config.adaptive_highlight = False
     if request.detail_boost is not None:
         config.detail_boost = request.detail_boost
     if request.processing_scale is not None:
@@ -652,7 +656,10 @@ def _run_conversion_once(
 
             planar = None
             if not use_sr and supports_planar(info):
-                planar = Planar420(info, cuda=processor.torch_device == "cuda")
+                fused = processor.cuda_packer is not None
+                planar = Planar420(info, cuda=processor.torch_device == "cuda", fused=fused)
+                if fused and planar.unpack is None:
+                    _emit_status(callbacks, "CUDA unpacking unavailable, using PyTorch interpolation")
             decoder = open_decoder(request.input_path, info, max_frames=request.max_frames, planar=planar is not None)
             stack.callback(abort_process, decoder)
             start_stderr_drain(decoder)
@@ -714,7 +721,10 @@ def _pump_frames(
     """Bound in-flight memory. Only the caller owns temporal state and callbacks."""
     sentinel = object()
     depth = 1 if info.width * info.height >= 3840 * 2160 else 3
-    decoded: queue.Queue = queue.Queue(maxsize=depth)
+    # CPU 4:2:0 interpolation is independent of the model and temporal
+    # state. Overlap it with rendering, but queue at most one BGR16 image.
+    unpack_on_read = planar is not None and processor.torch_device != "cuda"
+    decoded: queue.Queue = queue.Queue(maxsize=1 if unpack_on_read else depth)
     encoded: queue.Queue = queue.Queue(maxsize=depth)
     errors: queue.SimpleQueue = queue.SimpleQueue()
     stop = threading.Event()
@@ -724,6 +734,8 @@ def _pump_frames(
         try:
             while not stop.is_set() and not _cancelled(cancel_token):
                 frame = read_frame(decoder, info.width, info.height, info.high_depth, planar=planar is not None)
+                if unpack_on_read and frame is not None:
+                    frame = planar.bgr16(frame)
                 while not stop.is_set():
                     try:
                         decoded.put(sentinel if frame is None else frame, timeout=0.1)
@@ -788,11 +800,8 @@ def _pump_frames(
                 continue
             if frame is sentinel:
                 break
-            if planar is not None:
-                if processor.torch_device == "cuda":
-                    hdr = processor.process_frame_tensor(planar.rgb_tensor(frame), defer_readback=True)
-                else:
-                    hdr = processor.process_frame(planar.bgr16(frame))
+            if planar is not None and not unpack_on_read:
+                hdr = processor.process_frame_tensor(planar.rgb_tensor(frame), defer_readback=True)
             elif upscaler is not None and processor.torch_device and (
                 request.upscale_engine == "intel-vino" or processor.torch_device.startswith("cuda")
             ):
@@ -826,6 +835,7 @@ def _pump_frames(
             pass  # the writer drains the queue, then exits on stop
         if cancelled or broken.is_set() or not errors.empty():
             abort_process(decoder)
+            check_decoder_format(decoder)
         reader.join(timeout=5)
         if cancelled and (processed == 0 or not request.keep_partial_output_on_cancel):
             abort_process(encoder)

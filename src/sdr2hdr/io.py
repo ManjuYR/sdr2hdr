@@ -51,10 +51,23 @@ class VideoInfo:
     rotation: int = 0
     chroma_location: str | None = None
     audio_input_offset: float = 0.0
+    seek_origin: float | None = None
+    force_input_rate: bool = False
+    raw_timing: bool = False
 
     @property
     def frame_rate(self) -> Fraction:
         return self.rate or Fraction(str(self.fps)).limit_denominator(1_000_000)
+
+    @property
+    def input_rate_args(self) -> list[str]:
+        # For elementary streams with a known cadence we already decoded
+        # the header. Re-probing can override changing per-picture SAR with
+        # the first value before showinfo sees the frames.
+        args = ["-nofind_stream_info"] if self.raw_timing else []
+        if self.force_input_rate:
+            args += ["-r", str(self.frame_rate)]
+        return args
 
     @property
     def high_depth(self) -> bool:
@@ -157,13 +170,53 @@ def _check_estimated_rate(path: str, rate: Fraction) -> Fraction:
     return rate
 
 
+def _elementary_timing(
+    path: str, time_base: Fraction, nominal: Fraction | None,
+) -> tuple[Fraction | None, bool]:
+    """Return the raw picture rate and whether the decoder's durations disagree."""
+    # The demuxer can report a default average of 25 fps. H.264's nominal
+    # rate can count fields instead of frames. Check the displayed pictures.
+    sample = _probe(path, "-select_streams", "V:0", "-read_intervals", "%+#32",
+                    "-show_entries", "frame=best_effort_timestamp,duration,pkt_duration,sample_aspect_ratio")
+    frames = sample.get("frames", [])
+    # Some FFmpeg versions always expose a fixed SAR to the filter graph.
+    ratios = {_fraction(f.get("sample_aspect_ratio")) for f in frames}
+    if len(ratios - {None}) > 1:
+        raise ValueError("Video sample aspect ratio changed. Split the video at the change.")
+    durations = {f.get("duration", f.get("pkt_duration")) for f in frames}
+    # A bounded probe can flush an I/P picture while the B pictures
+    # preceding it are still outside the sample. Leave reordering room.
+    pts = [f.get("best_effort_timestamp") for f in frames[:16]]
+    if len(pts) == 1 and isinstance(pts[0], int) and durations <= {None, 0}:
+        # There is no cadence to infer. Give the lone picture one period
+        # at the demuxer's fallback rate, or FFmpeg 7.1 can drop it at EOF.
+        return None, True
+    if len(pts) > 1 and all(isinstance(t, int) for t in pts):
+        steps = {b - a for a, b in zip(pts, pts[1:])}
+    else:
+        steps = durations
+    if (not steps or not all(isinstance(t, int) and t > 0 for t in steps)
+            or max(steps) - min(steps) > 1):
+        return None, False
+    # For e.g. 27 fps, one picture alternates between 44444 and 44445
+    # ticks. Accept a nominal frame or field rate only within rounding.
+    if nominal:
+        for rate in (nominal, nominal / 2):
+            period = 1 / (rate * time_base)
+            if all(abs(t - period) <= 1 for t in steps):
+                return rate, durations != {period}
+    if len(steps) != 1:
+        return None, False
+    return 1 / (next(iter(steps)) * time_base), durations != steps
+
+
 def ffprobe_video(path: str) -> VideoInfo:
     data = _probe(
         path, "-show_entries",
         "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,pix_fmt,"
-        "duration,field_order,start_time,sample_aspect_ratio,color_range,color_space,color_transfer,"
+        "duration,field_order,start_time,time_base,sample_aspect_ratio,color_range,color_space,color_transfer,"
         "color_primaries,chroma_location:stream_disposition=attached_pic,timed_thumbnails,still_image:"
-        "stream_side_data=rotation:format=format_name,start_time,duration",
+        "stream_side_data=rotation:stream_tags=DURATION:format=format_name,start_time,duration",
     )
     streams = data.get("streams", [])
     # Match -map 0:V:0, even when a large album cover precedes the actual video.
@@ -185,6 +238,15 @@ def ffprobe_video(path: str) -> VideoInfo:
     frames = int(video["nb_frames"]) if str(video.get("nb_frames", "")).isdigit() else None
     duration = _number(video.get("duration"))
     rate = _fraction(video.get("avg_frame_rate"))
+    force_input_rate = False
+    measured = None
+    time_base = _fraction(video.get("time_base"))
+    if time_base and fmt.get("format_name") in {"h264", "hevc", "mpegvideo", "m4v"}:
+        # Regenerate timestamps when the decoder steps by rounded or
+        # missing durations (e.g. MPEG-4 Part 2 advancing 50, not 50050,
+        # ticks per frame). Never override timestamps in a container.
+        measured, force_input_rate = _elementary_timing(path, time_base, _fraction(video.get("r_frame_rate")))
+        rate = measured or rate
     if not rate and frames and duration and duration > 0:
         rate = (frames / Fraction(str(duration))).limit_denominator(1_000_000)
     rate = rate or _fraction(video.get("r_frame_rate"))
@@ -195,10 +257,51 @@ def ffprobe_video(path: str) -> VideoInfo:
     start = _number(video.get("start_time"))
     origin = _number(fmt.get("start_time"))
     audio_codecs, audio_input_offset = _audio_input(data)
+    matroska = "matroska" in fmt.get("format_name", "")
+    if (audio_codecs and origin is not None and not frames
+            and (start is None or (start == origin and duration is not None and matroska))):
+        # On short Matroska streams ffprobe may substitute the container
+        # start and duration for the video track's unknown values. Use the
+        # same first displayed picture as setpts=PTS-STARTPTS, even with
+        # reordered packets. Keep the stream estimate if no frame has a PTS.
+        sample = _probe(path, "-select_streams", "V:0", "-read_intervals", "%+#32",
+                        "-show_entries", "frame=best_effort_timestamp_time")
+        if sample.get("frames"):
+            first = _number(sample["frames"][0].get("best_effort_timestamp_time"))
+            if first is not None:
+                start = first
+    offset = max(0.0, start - origin) if start is not None and origin is not None else 0.0
+    container_duration = _number(fmt.get("duration"))
+    if matroska and (not duration or duration == container_duration):
+        # FFmpeg's Matroska DURATION tag records the end timestamp. Audio
+        # can continue well past the last picture, even for one-frame clips.
+        tag = video.get("tags", {}).get("DURATION", "")
+        match = re.fullmatch(r"([0-9]{1,6}):([0-5][0-9]):([0-5][0-9](?:\.[0-9]+)?)", tag)
+        if match:
+            end = int(match[1]) * 3600 + int(match[2]) * 60 + float(match[3])
+            length = end - (start or 0.0)
+            if 0 < length and (not container_duration or length <= container_duration + 0.001):
+                duration = length
+    if frames and 1 < frames <= 512 and rate != _fraction(video.get("r_frame_rate")):
+        # Short VFR files with reordered pictures can report a decode
+        # duration extending beyond the last displayed frame. Only replace
+        # the estimate when the bounded probe covers the complete track.
+        packets = _probe(path, "-select_streams", "V:0", "-read_intervals", "%+#513",
+                         "-show_entries", "packet=pts_time,duration_time").get("packets", [])
+        spans = [(_number(p.get("pts_time")), _number(p.get("duration_time"))) for p in packets]
+        if len(spans) == frames and all(pts is not None for pts, _ in spans):
+            last, length = max(spans, key=lambda span: span[0])
+            if length and length > 0:
+                duration = last + length - min(pts for pts, _ in spans)
+    if not duration and container_duration and container_duration > offset:
+        duration = container_duration - offset
+    # Raw MPEG-4 Part 2 has no seek index. Input-side -ss can return a
+    # later GOP with reset timestamps, indistinguishable from an early frame.
+    seek_origin = None if fmt.get("format_name") == "m4v" else start
     return VideoInfo(
-        width, height, float(rate), frames, video.get("pix_fmt"), duration or _number(fmt.get("duration")),
+        width, height, float(rate), frames, video.get("pix_fmt"), duration,
         video.get("field_order"), rate=rate, sar=sar,
-        start_offset=max(0.0, start - origin) if start is not None and origin is not None else 0.0,
+        start_offset=offset, seek_origin=seek_origin, force_input_rate=force_input_rate, raw_timing=measured is not None,
         color_space=video.get("color_space"), color_primaries=video.get("color_primaries"),
         color_transfer=video.get("color_transfer"), color_range=video.get("color_range"),
         audio_codecs=audio_codecs, audio_input_offset=audio_input_offset,
@@ -224,17 +327,26 @@ def yuv_matrix(info: VideoInfo) -> str:
 def input_scale_filter(info: VideoInfo) -> str:
     """Expand Y'CbCr to full-range nonlinear RGB before the selected EOTF."""
     limited = info.color_range in {"tv", "limited"}
-    if info.rgb and limited:
+    gray = re.fullmatch(r"gray((?:9|10|12|14|16)(?:le|be))?", info.pix_fmt or "")
+    prefix = "setparams=range=full,"
+    if gray:
+        # swscale can pass studio-range gray through unchanged and shift
+        # 10/12-bit values rather than map full white to 65535. Replicate
+        # plane zero at the native depth, then use the RGB path exactly once.
+        prefix += f"mergeplanes=format=gbrp{gray[1] or ''},"
+        if not limited:
+            return prefix + ("format=bgr48le" if info.high_depth else "format=bgr24")
+    if (info.rgb or gray) and limited:
         # RGB -> RGB swscale can pass TV codes through unchanged, even
         # with explicit range options. Expand all three channels once.
         if not info.high_depth:
             expr = "(val-16)*255/219+0.5"
-            return "setparams=range=full,format=bgr24,lutrgb=" + ":".join(f"{c}='{expr}'" for c in "rgb")
+            return prefix + "format=bgr24,lutrgb=" + ":".join(f"{c}='{expr}'" for c in "rgb")
         match = re.search(r"(9|10|12|14)(?:le|be)$", info.pix_fmt or "")
         depth = int(match[1]) if match else 16
         step = (1 << (depth - 8)) / ((1 << depth) - 1)
         levels = ":".join(f"{c}imin={16 * step}:{c}imax={235 * step}" for c in "rgb")
-        return f"setparams=range=full,format=bgr48le,colorlevels={levels}"
+        return f"{prefix}format=bgr48le,colorlevels={levels}"
     full = info.color_range in {"pc", "full"} or (info.pix_fmt or "").startswith("yuvj")
     in_range = "pc" if full or (info.rgb and not limited) else "tv"
     options = [f"in_range={in_range}", "out_range=pc", "flags=bicubic+accurate_rnd+full_chroma_int"]
@@ -250,11 +362,40 @@ def input_scale_filter(info: VideoInfo) -> str:
     return "scale=" + ":".join(options)
 
 
+_GRAPH_KEY = "sdr2hdr.filtergraph"
+_GRAPH_MARKER = f"{_GRAPH_KEY}=initialized".encode("ascii")
+_TIMELINE_ERROR = b"non monotonically increasing dts"
+_FRAME_PROPERTIES = re.compile(rb"\b(fmt|cl|sar|s|color_range|color_space|color_primaries|color_trc):(\S+)")
+_LOG_ERROR = re.compile(rb"(?:\[[^\]\r\n]+ @ [^\]\s]+\] )*\[(?:error|fatal|panic)\]")
+
+
+def check_decoder_format(process: subprocess.Popen[bytes]) -> None:
+    if getattr(process, "_format_changed", False):
+        raise RuntimeError(
+            "Video format changed or the decoder timeline restarted. Split the video at the change "
+            "or normalize its resolution, pixel format and colour tags before conversion."
+        )
+
+
 def open_decoder(
     path: str, info: VideoInfo, *, max_frames: int | None = None, sample_every: int | None = None,
     planar: bool = False,
 ) -> subprocess.Popen[bytes]:
     filters = []
+    available = _ffmpeg_filters()
+    log_frames = b" showinfo " in available
+    # Primaries and transfer characteristics can change without a graph
+    # restart. Observe decoded frames before deinterlacing or sampling.
+    if log_frames:
+        filters.append("showinfo@sdr2hdr=checksum=0")
+    # Reinitializing the filter graph resets STARTPTS, fps and the frame
+    # counter used for training samples. FFmpeg can lose buffered pictures
+    # and still exit successfully. Emit one marker per graph, before fps.
+    if b" metadata " in available:
+        filters += [
+            f"metadata=mode=add:key={_GRAPH_KEY}:value=initialized:enable='eq(n,0)'",
+            rf"metadata=mode=print:key={_GRAPH_KEY}:file='pipe\:2':direct=1:enable='eq(n,0)'",
+        ]
     if is_interlaced_video(info):
         filters.append("bwdif=mode=send_frame:parity=auto:deint=all")
     # Make a single CFR decision using input timestamps. Restore the original
@@ -272,13 +413,22 @@ def open_decoder(
         filters.append(input_scale_filter(info))
         pixel_format = "bgr48le" if info.high_depth else "bgr24"
     cmd = [
-        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(Path(path).absolute()),
+        "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-v", "level+info" if log_frames else "error",
+        "-xerror", *info.input_rate_args, "-i", str(Path(path).absolute()),
         "-map", "0:V:0", "-vf", ",".join(filters), "-fps_mode", "passthrough",
         "-f", "rawvideo", "-pix_fmt", pixel_format,
     ]
     if max_frames is not None:
         cmd += ["-frames:v", str(max_frames)]
-    return subprocess.Popen(cmd + ["pipe:1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, **MEDIA_PROCESS_OPTIONS)
+    # Keep the log prefixes machine-readable even when terminal colours
+    # are forced in the parent environment.
+    process = subprocess.Popen(
+        cmd + ["pipe:1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "AV_LOG_FORCE_NOCOLOR": "1"}, **MEDIA_PROCESS_OPTIONS,
+    )
+    process._watch_decoder = True  # type: ignore[attr-defined]
+    process._log_frames = log_frames  # type: ignore[attr-defined]
+    return process
 
 
 def build_audio_output_args(output_path: str, source_path: str, codecs: tuple[str, ...] | None = None) -> list[str]:
@@ -432,6 +582,13 @@ def open_encoder(
             cmd += ["-cq", "14", "-tier", "high", "-maxrate", "90M"]
         else:
             cmd += ["-cq", "18"]
+            # The implicit NVENC limit can bind well before CQ 18 in UHD.
+            # Use the Main tier Level 5 budget only above the 4.1 picture
+            # limit and within the Level 5 picture and sample-rate bounds.
+            # Leave level selection and the actual bitrate to the encoder.
+            pixels = width * height
+            if 2_228_224 < pixels <= 8_912_896 and pixels * info.frame_rate <= 267_386_880:
+                cmd += ["-maxrate", "25M"]
     elif encoder == "hevc_qsv":
         cmd += ["-preset", "slow", "-global_quality", "18"]
     elif encoder == "hevc_videotoolbox":
@@ -451,6 +608,10 @@ def read_frame(
 
 def read_frame_into(process: subprocess.Popen[bytes], frame: np.ndarray) -> bool:
     """Fill a caller-owned frame, distinguishing clean EOF from a short read."""
+    if getattr(process, "_log_frames", False):
+        # Direct read_frame users also need to drain the per-frame log.
+        start_stderr_drain(process)
+    check_decoder_format(process)
     assert process.stdout is not None
     view = memoryview(frame).cast("B")
     received = 0
@@ -472,9 +633,48 @@ def start_stderr_drain(process: subprocess.Popen[bytes]) -> None:
     chunks: deque[bytes] = deque(maxlen=16)
 
     def _drain() -> None:
+        watch = getattr(process, "_watch_decoder", False)
+        log_frames = getattr(process, "_log_frames", False)
+        read = getattr(stream, "read1", stream.read) if watch else stream.read
+        if log_frames:
+            read = stream.readline
+        properties: dict[bytes, bytes] = {}
+        tail = b""
+        graphs = 0
+        continuation = False
         try:
-            while chunk := stream.read(4096):
-                chunks.append(chunk)
+            while chunk := read(4096):
+                if log_frames:
+                    # A title or filename can contain the marker or a log
+                    # prefix. Only recognize them at the start of a real
+                    # line, including when readline splits long metadata.
+                    at_start = not continuation
+                    continuation = not chunk.endswith(b"\n")
+                    if not at_start:
+                        continue
+                    if chunk.startswith(b"[showinfo@sdr2hdr ") and (b" color_range:" in chunk or b" fmt:" in chunk):
+                        for key, value in _FRAME_PROPERTIES.findall(chunk):
+                            if properties.setdefault(key, value) != value:
+                                process._format_changed = True  # type: ignore[attr-defined]
+                        continue
+                    if chunk.rstrip(b"\r\n") == _GRAPH_MARKER:
+                        graphs += 1
+                    elif _LOG_ERROR.match(chunk):
+                        chunks.append(chunk)
+                    else:
+                        continue
+                    block = chunk
+                else:
+                    chunks.append(chunk)
+                    if not watch:
+                        continue
+                    # With no per-frame logs we read raw blocks. Markers or
+                    # DTS errors may straddle reads or fall out of the log.
+                    block = tail + chunk
+                    graphs += block.count(_GRAPH_MARKER) - tail.count(_GRAPH_MARKER)
+                    tail = block[1 - max(len(_GRAPH_MARKER), len(_TIMELINE_ERROR)):]
+                if graphs > 1 or _TIMELINE_ERROR in block:
+                    process._format_changed = True  # type: ignore[attr-defined]
         except (OSError, ValueError):
             pass
 
@@ -493,15 +693,17 @@ def abort_process(process: subprocess.Popen[bytes]) -> None:
         except (subprocess.TimeoutExpired, OSError):
             process.kill()
             process.wait(timeout=5)
+    # Consume any pending format change before a cancellation can publish
+    # a partial file. The child is gone, so its stderr can drain to EOF.
+    thread = getattr(process, "_stderr_drain_thread", None)
+    if thread is not None:
+        thread.join(timeout=2)
     for handle in (process.stdout, process.stdin, process.stderr):
         if handle is not None:
             try:
                 handle.close()
             except OSError:
                 pass
-    thread = getattr(process, "_stderr_drain_thread", None)
-    if thread is not None:
-        thread.join(timeout=2)
 
 
 def finalize_process(process: subprocess.Popen[bytes], name: str, allow_broken_pipe: bool = False) -> None:
@@ -524,6 +726,7 @@ def finalize_process(process: subprocess.Popen[bytes], name: str, allow_broken_p
         thread.join(timeout=5)
     if process.stderr is not None:
         process.stderr.close()
+    check_decoder_format(process)
     stderr = b"".join(getattr(process, "_stderr_drain_chunks", ())).decode("utf-8", "replace").strip()
     if allow_broken_pipe and "broken pipe" in stderr.lower():
         return

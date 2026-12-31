@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from scripts import export_model
+from scripts import export_model, prepare_data
 from scripts.prepare_data import _prepare_video
 from scripts.train import (
     _compute_heuristic_base_maps,
@@ -49,6 +49,30 @@ def test_single_source_split_never_shares_frame_variants():
     for samples in ([], paths[:3]):
         with pytest.raises(ValueError, match="two distinct"):
             split_train_val_indices(samples)
+
+
+def test_single_clip_split_uses_recorded_frame_instead_of_sampling_counter(tmp_path):
+    paths = [tmp_path / f"clip_frame_{i:06d}_{profile}.npz"
+             for i, profile in ((1, "night"), (2, "night"), (2, "natural"), (3, "natural"))]
+    # Sampling two profiles with different intervals can put frame 48
+    # under different counters. It must never appear on both sides.
+    for path, frame in zip(paths, (0, 48, 24, 48)):
+        np.savez(path, source_frame=frame)
+    with pytest.warns(UserWarning, match="held-out"):
+        train, val = split_train_val_indices(paths, val_fraction=0.25)
+    assert train == [0, 2] and val == [1, 3]
+    np.savez(paths[0], source_frame=-1)
+    with pytest.raises(ValueError, match="Invalid source_frame"):
+        split_train_val_indices(paths)
+    np.savez(paths[0], peak_nits=1000)
+    with pytest.raises(ValueError, match="Mixed source_frame"):
+        split_train_val_indices(paths)
+
+
+def test_legacy_single_clip_tail_is_chronological():
+    paths = [Path(f"clip_frame_{i}_night.npz") for i in (1, 10, 2)]
+    with pytest.warns(UserWarning, match="held-out"):
+        assert split_train_val_indices(paths) == ([0, 2], [1])
 
 
 def test_reproducible_epoch_variation_and_small_images(tmp_path):
@@ -132,6 +156,32 @@ def test_review_plan_cannot_replace_an_input_or_reuse_image_for_metrics(tmp_path
         with pytest.raises(SystemExit):
             review.compare_main([str(src), "hdr.mp4", str(tmp_path), "--times", "0", "--metrics-json", str(output)])
     assert list(tmp_path.iterdir()) == [src] and src.read_bytes() == b"original"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_training_rejects_transfer_change_even_between_samples(tmp_path, monkeypatch, capsys):
+    def segment(trc):
+        tags = f"format=yuv420p10le,setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc={trc}"
+        return subprocess.check_output([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=96x64:r=25:d=0.4",
+            "-vf", tags, "-c:v", "libx265", "-bf", "0", "-g", "10", "-color_range", "tv",
+            "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", trc, "-f", "hevc", "-",
+        ], timeout=30)
+
+    raw = tmp_path / "source"
+    raw.mkdir()
+    (raw / "mixed.hevc").write_bytes(segment("smpte2084") + segment("arib-std-b67"))
+    output = tmp_path / "samples"
+    output.mkdir()
+    original = output / "previous.npz"
+    original.write_bytes(b"previous")
+    monkeypatch.setattr(sys, "argv", ["prepare_data", "--input-dir", str(raw), "--out-dir", str(output),
+                                      "--sample-every", "24", "--degradation-profiles", "natural"])
+    with pytest.raises(SystemExit) as exc:
+        prepare_data.main()
+    assert exc.value.code == 2
+    assert "format changed" in capsys.readouterr().err
+    assert list(output.iterdir()) == [original] and original.read_bytes() == b"previous"
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")

@@ -105,6 +105,7 @@ def profile_calls(cuda):
         "open_encoder",
         "read_frame",
         "finalize_process",
+        "measure_decoded_light_levels",
         "restamp_hdr_metadata",
         "build_enhancer",
         "mux_hdr10",
@@ -127,6 +128,7 @@ def profile_calls(cuda):
         "_finish_torch",
         "_torch_update_light_levels",
         "_torch_scene",
+        "_torch_masks",
         "_torch_stabilize_gain_map",
     ):
         instrument(core.SDRToHDRProcessor, name, True)
